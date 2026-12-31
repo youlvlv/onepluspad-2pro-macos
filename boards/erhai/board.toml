@@ -703,6 +703,34 @@ macos_gib = 64
 usb_vendor = "0x1d6b"
 usb_product = "0x0104"
 
+# Dual-slot (Virtual A/B) partition templates and protection tiers for Android OTA support.
+# Hard-invariant partitions after super must never shift LBA during OTA or re-hook;
+# OTA-mutable partitions may change content hashes across Android updates.
+[installer.slots]
+slots = ["a", "b"]
+boot_template = ["boot_{slot}", "init_boot_{slot}", "vendor_boot_{slot}"]
+backup_template = ["boot_{slot}", "init_boot_{slot}", "vendor_boot_{slot}", "abl_{slot}"]
+hard_invariant = ["macos_esp", "macos_nvram", "macos", "linux_rootfs", "linux_data"]
+ota_mutable = [
+    "boot_a", "boot_b",
+    "init_boot_a", "init_boot_b",
+    "vendor_boot_a", "vendor_boot_b",
+    "dtbo_a", "dtbo_b",
+    "abl_a", "abl_b",
+]
+
+[installer.slots.slot_a]
+boot = "boot_a"
+init_boot = "init_boot_a"
+vendor_boot = "vendor_boot_a"
+abl = "abl_a"
+
+[installer.slots.slot_b]
+boot = "boot_b"
+init_boot = "init_boot_b"
+vendor_boot = "vendor_boot_b"
+abl = "abl_b"
+
 [[installer.protected]]
 number = 1
 first = 6

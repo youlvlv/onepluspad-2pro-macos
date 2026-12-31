@@ -1,0 +1,12 @@
+[package]
+name = "erhai-rehook"
+version = "1.0.0"
+edition = "2021"
+license = "BSD-2-Clause-Patent"
+description = "Static ARM64 tool for OnePlus Pad 2 Pro dual-slot GPT, Stage 0 boot-hook, AVB footer, and ELF/MBN ARB verification"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -201,6 +201,7 @@ Demos and development updates are on Xiaohongshu (RED) as [yzddmr6](https://xhsl
 - [Why is there no system image to download](docs/FAQ.en.md#why-is-there-no-system-image-to-download) (the tablet downloads Apple's files itself during installation and assembles them on the device; the result contains Apple files and GPL/APSL-linked code and cannot be distributed; the Release provides the installation environment and prebuilt archives without Apple files)
 - [Can I use the App Store and iCloud](docs/FAQ.en.md#can-i-use-the-app-store-and-icloud) (App Store and core iCloud services work; Advanced Data Protection requiring Apple's security chip is unsupported)
 - [How to upgrade](docs/INSTALL.en.md#upgrade) (choose "Check for update" in "Install and update"; user files and settings stay, also when the new version changes macOS; from 0.16.0 or earlier a computer is needed once more)
+- [How to update Android (ColorOS / OxygenOS)](docs/ANDROID-OTA.en.md) (dual-slot Virtual A/B OTA support via rootless host workflow or on-device KernelSU module without disturbing macOS partitions)
 - [How do I rescue a broken installation](docs/FAQ.en.md#how-do-i-rescue-a-broken-installation) (stock bootloader stays intact, so fastboot can always start the installer again, with automatic fallback and resume support)
 
 More answers are in the [FAQ](docs/FAQ.en.md). To report a problem, open an [issue](../../issues); to contribute, read [CONTRIBUTING](CONTRIBUTING.en.md); for security issues, see [SECURITY](SECURITY.en.md).

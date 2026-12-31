@@ -199,6 +199,7 @@
 - [为什么不提供系统镜像下载](docs/FAQ.md#为什么不提供系统镜像下载)（Apple 的文件由平板在安装时自行下载并本机组装；组装结果含 Apple 文件与 GPL/APSL 链接限制，不可分发；Release 提供不含 Apple 文件的安装环境与预构建包）
 - [能用 App Store 和 iCloud 吗](docs/FAQ.md#能用-app-store-和-icloud-吗)（App Store 与基础 iCloud 服务均已支持；不支持依赖安全芯片的高级数据保护）
 - [如何升级到新版本](docs/INSTALL.md#升级)（在“安装与更新”中选择“检查新版本”，保留用户文件与设置，新版本更换 macOS 版本时也一样；从 0.16.0 或更早的版本升级还要用一次电脑）
+- [如何更新 Android（ColorOS / OxygenOS）系统](docs/ANDROID-OTA.md)（支持双槽位 Virtual A/B 系统更新，提供免 Root 电脑端流程与 KernelSU 本机一键 Re-hook 模块，不破坏 macOS 分区）
 - [装坏了怎么救](docs/FAQ.md#装坏了怎么救)（原厂引导程序不变，随时可进 fastboot 重新启动安装环境，并有自动回退与续跑恢复）
 
 完整问答见 [FAQ](docs/FAQ.md)。遇到问题请提交 [Issue](../../issues)；参与开发请阅读 [CONTRIBUTING](CONTRIBUTING.md)；安全问题请见 [SECURITY](SECURITY.md)。

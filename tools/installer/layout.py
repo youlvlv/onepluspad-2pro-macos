@@ -32,10 +32,45 @@ ESP_NAME = 'macos_esp'
 NVRAM_NAME = 'macos_nvram'
 LINUX_ROOTFS_NAME = 'linux_rootfs'
 MACOS_NAME = 'macos'
-# The boot partitions of slot A an installation backs up and restores, and the bootloader's, which are only kept beside them:
+# The boot partitions of slot A/B an installation backs up and restores, and the bootloader's, which are only kept beside them:
 # a tablet upgraded past its fastboot has nothing else of its own to return to.
+SLOTS_CFG = CFG.get('slots', {})
+VALID_SLOTS = tuple(SLOTS_CFG.get('slots', ('a', 'b')))
+TRIPLET_TEMPLATE = tuple(SLOTS_CFG.get('boot_template', ('boot_{slot}', 'init_boot_{slot}', 'vendor_boot_{slot}')))
+BACKUP_TEMPLATE = tuple(SLOTS_CFG.get('backup_template', ('boot_{slot}', 'init_boot_{slot}', 'vendor_boot_{slot}', 'abl_{slot}')))
+HARD_INVARIANT_PARTITIONS = tuple(SLOTS_CFG.get('hard_invariant', (ESP_NAME, NVRAM_NAME, MACOS_NAME, LINUX_ROOTFS_NAME, 'linux_data')))
+OTA_MUTABLE_PARTITIONS = tuple(SLOTS_CFG.get('ota_mutable', (
+    'boot_a', 'boot_b', 'init_boot_a', 'init_boot_b', 'vendor_boot_a', 'vendor_boot_b',
+    'dtbo_a', 'dtbo_b', 'abl_a', 'abl_b',
+)))
 TRIPLET = ('boot_a', 'init_boot_a', 'vendor_boot_a')
 BOOTLOADER = ('abl_a', 'abl_b', 'engineering_cdt_a', 'engineering_cdt_b')
+
+
+def slot_triplet(slot):
+    """Return ('boot_{slot}', 'init_boot_{slot}', 'vendor_boot_{slot}') for slot 'a' or 'b'."""
+    need(slot in VALID_SLOTS, f'Unsupported slot {slot!r}; expected one of {", ".join(VALID_SLOTS)}')
+    return tuple(tpl.format(slot=slot) for tpl in TRIPLET_TEMPLATE)
+
+
+def slot_backup_parts(slot):
+    """Return the per-slot backup partitions including abl_{slot}."""
+    need(slot in VALID_SLOTS, f'Unsupported slot {slot!r}; expected one of {", ".join(VALID_SLOTS)}')
+    return tuple(tpl.format(slot=slot) for tpl in BACKUP_TEMPLATE)
+
+
+def verify_hard_invariants(before, after):
+    """Verify that no hard-invariant multi-OS partition after super shifted LBA, number, or type GUID."""
+    before_map = {p.name: p for p in before.parts if p.name in HARD_INVARIANT_PARTITIONS}
+    after_map = {p.name: p for p in after.parts if p.name in HARD_INVARIANT_PARTITIONS}
+    need(before_map.keys() == after_map.keys(),
+         f'Hard-invariant partition set changed: before={sorted(before_map)}, after={sorted(after_map)}')
+    for name, bp in before_map.items():
+        ap = after_map[name]
+        need((ap.number, ap.first, ap.last, ap.kind) == (bp.number, bp.first, bp.last, bp.kind),
+             f'Hard-invariant partition {name} shifted: '
+             f'was #{bp.number} [{bp.first}..{bp.last}] ({bp.kind}), '
+             f'now #{ap.number} [{ap.first}..{ap.last}] ({ap.kind})')
 LAYOUT_SYSTEMS = runpy.run_path(str(REPO / 'boot/menu/config.py'))['LAYOUTS']
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
 PARTITIONS = {'android': ['userdata'], 'linux': [LINUX_ROOTFS_NAME, 'linux_data'], 'macos': [MACOS_NAME]}

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Stage 0 pre-OS boot selector for boot_a (with or without an Android v4 kernel).
+ * Stage 0 pre-OS boot selector for boot_{a,b} (with or without an Android v4 kernel).
+ * Preserves x0..x3 and the ABL-provided FDT (including androidboot.slot_suffix) untouched.
  *
  * Entry register preservation and PC-relative parameter block follow:
  *   Origin: slwyts <slwyts@foxmail.com>, Project-SunUEFI

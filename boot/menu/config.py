@@ -114,6 +114,7 @@ def generate_unixnu_toml(
     board_config: Path | None = None,
     macos: MacosEntry | None = None,
     linux: LinuxEntry | None = None,
+    android_slot: str | None = None,
 ) -> str:
     """Render unixnu.toml for the given set of installed operating systems."""
     installed = _normalize_systems(systems)
@@ -135,6 +136,9 @@ def generate_unixnu_toml(
             raise ValueError("fallback_timeout must be an integer >= 1")
         chosen_fallback_timeout = fallback_timeout
 
+    if android_slot is not None and android_slot not in ("a", "b"):
+        raise ValueError(f"android_slot must be 'a' or 'b' (got {android_slot!r})")
+
     ui_title = title if title is not None else _board_title(board_config)
     macos_spec = macos or MacosEntry()
     linux_spec = linux or LinuxEntry()
@@ -148,12 +152,16 @@ def generate_unixnu_toml(
         f"timeout = {chosen_timeout}",
         f"fallback_timeout = {chosen_fallback_timeout}",
         "connect_all = true",
+    ]
+    if android_slot is not None:
+        lines.append(f"android_slot = {_toml_quote(android_slot, 'android_slot')}")
+    lines.extend([
         "",
         "[ui]",
         f"title = {_toml_quote(ui_title, 'ui.title')}",
         'console = "graphics"',
         'layout = "auto"',
-    ]
+    ])
 
     if "linux" in installed:
         lines.extend([
@@ -228,11 +236,15 @@ def parse_unixnu_toml(text: str) -> dict:
     default = boot.get("default", systems[0])
     if default not in systems:
         raise ValueError(f"Default entry {default!r} is not an installed operating system ({systems})")
+    android_slot = boot.get("android_slot", "a")
+    if android_slot not in ("a", "b"):
+        raise ValueError(f"Unsupported [boot].android_slot: {android_slot!r}")
     return {
         "version": SCHEMA_VERSION,
         "default": default,
         "timeout": int(boot.get("timeout", DEFAULT_MULTI_TIMEOUT)),
         "fallback_timeout": int(boot.get("fallback_timeout", DEFAULT_FALLBACK_TIMEOUT)),
+        "android_slot": android_slot,
         "title": (doc.get("ui") or {}).get("title", "UniXNU"),
         "systems": systems,
         "entries": entries,
@@ -240,6 +252,34 @@ def parse_unixnu_toml(text: str) -> dict:
 
 
 _DEFAULT_LINE_RE = re.compile(r'^(\s*default\s*=\s*)(?:"(?:\\.|[^"\\])*"|\'[^\']*\')(\s*(?:#.*)?)$', re.M)
+_ANDROID_SLOT_LINE_RE = re.compile(r'^(\s*android_slot\s*=\s*)(?:"(?:\\.|[^"\\])*"|\'[^\']*\')(\s*(?:#.*)?)$', re.M)
+
+
+def set_android_slot(text: str, slot: str) -> str:
+    """Update or insert [boot].android_slot = "a"|"b" in place in unixnu.toml."""
+    slot = slot.strip().lower()
+    if slot not in ("a", "b"):
+        raise ValueError(f"android_slot must be 'a' or 'b' (got {slot!r})")
+    parse_unixnu_toml(text)
+    updated, count = _ANDROID_SLOT_LINE_RE.subn(rf'\g<1>{_toml_quote(slot, "android_slot")}\g<2>', text, count=1)
+    if count == 1:
+        if parse_unixnu_toml(updated)["android_slot"] != slot:
+            raise ValueError("Could not update [boot].android_slot in unixnu.toml")
+        return updated
+    lines = text.splitlines(keepends=True)
+    headers = [i for i, line in enumerate(lines) if line.lstrip().startswith("[")] + [len(lines)]
+    block = next(((first, end) for first, end in zip(headers, headers[1:]) if lines[first].strip() == "[boot]"), None)
+    if block is None:
+        raise ValueError("Expected a [boot] section in unixnu.toml")
+    first, end = block
+    last = max(i for i in range(first, end) if lines[i].strip())
+    if not lines[last].endswith("\n"):
+        lines[last] += "\n"
+    lines.insert(last + 1, f'android_slot = {_toml_quote(slot, "android_slot")}\n')
+    updated = "".join(lines)
+    if parse_unixnu_toml(updated)["android_slot"] != slot:
+        raise ValueError("Could not insert [boot].android_slot in unixnu.toml")
+    return updated
 
 
 def set_default_system(text: str, system_id: str) -> str:
@@ -390,6 +430,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     sdbg.add_argument("config", type=Path)
     sdbg.add_argument("state", choices=("on", "off", "status"))
 
+    sstatus = sub.add_parser("status", help="show boot defaults, android_slot, and OTA state from unixnu.toml")
+    sstatus.add_argument("config", type=Path)
+    sstatus.add_argument("--ota-state", type=Path, help="optional path to EFI/erhai-installer/ota-state.toml")
+
+    sslot = sub.add_parser("android-slot", help="update [boot].android_slot in unixnu.toml")
+    sslot.add_argument("config", type=Path)
+    sslot.add_argument("slot", choices=("a", "b"))
+
     args = parser.parse_args(argv)
     if args.cmd == "generate":
         systems = LAYOUTS[args.layout] if args.layout else [s for s in args.systems.split(",") if s.strip()]
@@ -438,6 +486,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             updated = set_debug_channel(text, args.state == "on")
             if updated != text:
                 _write_atomic(args.config, updated)
+        return 0
+
+    if args.cmd == "status":
+        info = parse_unixnu_toml(args.config.read_text(encoding="utf-8"))
+        ota_state = "idle"
+        ota_prev_slot = ""
+        ota_abl_modified = False
+        ota_path = args.ota_state
+        if ota_path is None:
+            candidate = args.config.resolve().parents[1] / "erhai-installer/ota-state.toml"
+            if candidate.is_file():
+                ota_path = candidate
+        if ota_path is not None and ota_path.is_file():
+            ota_doc = tomllib.loads(ota_path.read_text(encoding="utf-8"))
+            ota_state = str(ota_doc.get("state", "idle"))
+            ota_prev_slot = str(ota_doc.get("prev_slot", ""))
+            ota_abl_modified = bool(ota_doc.get("abl_modified", False))
+        print(f"default={info['default']}")
+        print(f"timeout={info['timeout']}")
+        print(f"android_slot={info['android_slot']}")
+        print(f"ota_state={ota_state}")
+        if ota_prev_slot:
+            print(f"ota_prev_slot={ota_prev_slot}")
+        if ota_abl_modified:
+            print("ota_abl_modified=true")
+        return 0
+
+    if args.cmd == "android-slot":
+        updated = set_android_slot(args.config.read_text(encoding="utf-8"), args.slot)
+        _write_atomic(args.config, updated)
         return 0
 
     return 1

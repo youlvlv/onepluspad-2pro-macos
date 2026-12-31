@@ -59,6 +59,7 @@ static void usage(FILE *out)
                  "The USB debug channel is set in the boot menu on the ESP: from Ubuntu (boot-switch debug) or at installation.\n");
 #else
     fprintf(out, "usage:\n  boot-switch list [--config FILE]\n"
+                 "  boot-switch status [--config FILE]\n"
                  "  boot-switch default <macos|linux|android> [--config FILE]\n"
                  "  boot-switch debug <on|off|status> [--config FILE]\n"
                  "      macOS's USB debug channel from its next start: an unauthenticated root shell and input injection\n"
@@ -93,6 +94,7 @@ static int parse_cli(int argc, char **argv, struct cli_opts *o)
 #ifdef __linux__
     int need_target = strcmp(o->cmd, "next") == 0 || strcmp(o->cmd, "default") == 0 || strcmp(o->cmd, "debug") == 0;
     int valid_noarg = strcmp(o->cmd, "clear-attempts") == 0 || strcmp(o->cmd, "list") == 0 ||
+                      strcmp(o->cmd, "status") == 0 ||
                       strcmp(o->cmd, "dump") == 0 || strcmp(o->cmd, "boot-stage") == 0;
 #else
     int need_target = strcmp(o->cmd, "next") == 0 || strcmp(o->cmd, "debug") == 0;
@@ -665,6 +667,12 @@ int main(int argc, char **argv)
         int rc = opts.config_path
             ? run_config_py("list", opts.config_path, NULL, inv > 0, inv_mask)
             : linux_esp_config_op(0, "list", NULL, inv > 0, inv_mask);
+        return rc == 0 ? 0 : 1;
+    }
+    if (strcmp(opts.cmd, "status") == 0) {
+        int rc = opts.config_path
+            ? run_config_py("status", opts.config_path, NULL, 0, 0)
+            : linux_esp_config_op(0, "status", NULL, 0, 0);
         return rc == 0 ? 0 : 1;
     }
     if (strcmp(opts.cmd, "default") == 0) {

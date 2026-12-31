@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Mark slot A as started successfully in the GPT that holds boot_a. fastboot flash clears the mark, a partition
-written directly keeps whatever it had, and only Android sets it: without it ABL starts slot A 7 times and then stops in
-fastboot.
+"""Detect the active A/B slot and mark the active boot_{slot} as started successfully in the GPT.
+fastboot flash clears the mark, a partition written directly keeps whatever it had, and only Android sets it:
+without it ABL starts the active slot 7 times and then stops in fastboot.
 
-The installer environment runs this file, `boot_slot.py ESP_DEVICE`. In both copies of the table it changes the eight A/B
-bits of boot_a's entry and the two CRCs over them, or nothing at all."""
+The installer environment runs this file, `boot_slot.py ESP_DEVICE [--slot a|b|auto]`. In both copies of the table
+it changes the eight A/B bits of boot_{slot}'s entry and the two CRCs over them, or nothing at all."""
+import argparse
 from collections import namedtuple
 from contextlib import closing
 from dataclasses import dataclass
@@ -34,11 +35,14 @@ Entry = namedtuple('Entry', 'kind guid first last attributes name')
 SLOT = 48 + 6
 MARKED = 0x7F
 ACTIVE = 1 << 50
-WARNING = '''WARNING boot_a is not marked as started successfully: {}.
-The installation is complete and the tablet starts as usual, but without the mark the bootloader starts slot A only 7 times.
-If the tablet later stops in fastboot, run: fastboot --set-active=a && fastboot reboot
-没能把 boot_a 标记为“启动成功”。安装已完成，平板照常启动，但没有这个标记时引导程序只启动 A 槽 7 次。
-以后如果停在 fastboot，运行：fastboot --set-active=a && fastboot reboot'''
+SUCCESSFUL = 1 << 54
+UNBOOTABLE = 1 << 55
+VALID_SLOTS = ('a', 'b')
+WARNING = '''WARNING boot_{slot} is not marked as started successfully: {error}.
+The installation is complete and the tablet starts as usual, but without the mark the bootloader starts slot {slot_upper} only 7 times.
+If the tablet later stops in fastboot, run: fastboot --set-active={slot} && fastboot reboot
+没能把 boot_{slot} 标记为“启动成功”。安装已完成，平板照常启动，但没有这个标记时引导程序只启动 {slot_upper} 槽 7 次。
+以后如果停在 fastboot，运行：fastboot --set-active={slot} && fastboot reboot'''
 DAMAGED = ('Do not restart or power off the tablet: {}. The other copy of the partition table is complete. Report this in an '
            'issue. 不要重启或关机：分区表有一份没能恢复，另一份完整，请提 Issue。')
 
@@ -53,7 +57,7 @@ class Disk:
 
     def __init__(self, path, sector):
         self.sector = sector
-        self.fd = os.open(path, os.O_RDWR | os.O_DIRECT)
+        self.fd = os.open(path, os.O_RDWR | getattr(os, 'O_DIRECT', 0))
 
     def close(self):
         os.close(self.fd)
@@ -116,6 +120,56 @@ def header_crc(header, size):
     return zlib.crc32(header[:16] + bytes(4) + header[20:size])
 
 
+def parse_slot_attributes(attributes):
+    """Decode ABL A/B attribute bits (48..55) from a 64-bit GPT partition attribute value."""
+    byte = (attributes >> 48) & 0xFF
+    return dict(
+        priority=byte & 0x03,
+        active=bool(byte & 0x04),
+        tries=(byte >> 3) & 0x07,
+        successful=bool(byte & 0x40),
+        unbootable=bool(byte & 0x80),
+        raw=byte,
+    )
+
+
+def validate_slot_name(slot):
+    need(slot in VALID_SLOTS, f'unsupported slot {slot!r}; expected one of {", ".join(VALID_SLOTS)}')
+    return slot
+
+
+def read_verified_copies(disk):
+    """Read and cross-verify primary and backup GPT copies on DISK."""
+    primary = read_copy(disk, 1)
+    backup = read_copy(disk, primary.fields.other)
+    need(backup.fields.other == 1, 'the two GPT headers do not point at each other')
+    need(backup.entries == primary.entries, 'the two copies of the GPT differ')
+    sectors = [lba + i for copy in (backup, primary) for lba, data in copy.runs() for i in range(len(data) // disk.sector)]
+    need(len(set(sectors)) == len(sectors), 'the two copies of the GPT overlap')
+    return primary, backup
+
+
+def detect_active_slot(gpt):
+    """Detect the active slot ('a' or 'b') from a Copy or Disk by inspecting boot_a and boot_b A/B attribute bits."""
+    primary = gpt if isinstance(gpt, Copy) else read_verified_copies(gpt)[0]
+    _, entry_a = primary.find('boot_a')
+    _, entry_b = primary.find('boot_b')
+    info_a = parse_slot_attributes(entry_a.attributes)
+    info_b = parse_slot_attributes(entry_b.attributes)
+    need(info_a['active'] != info_b['active'],
+         f'cannot determine a unique active slot (boot_a active={info_a["active"]}, boot_b active={info_b["active"]})')
+    return 'a' if info_a['active'] else 'b'
+
+
+def slot_status(gpt):
+    """Return decoded A/B attributes for both boot_a and boot_b."""
+    primary = gpt if isinstance(gpt, Copy) else read_verified_copies(gpt)[0]
+    return {
+        slot: parse_slot_attributes(primary.find(f'boot_{slot}')[1].attributes)
+        for slot in VALID_SLOTS
+    }
+
+
 def read_copy(disk, lba):
     """The copy whose header is at LBA, with both its CRCs checked."""
     header = disk.read(lba, 1)
@@ -147,21 +201,28 @@ def put_back(disk, copies, number):
             raise Damaged(f'the partition table copy at sector {copy.fields.lba} could not be put back')
 
 
-def mark(disk, boot_a, keep):
-    """Mark BOOT_A, (number, first sector, last sector) as the kernel has it, in both copies of DISK's table, after
-    KEEP(copies) has saved them. Returns whether anything was written. A ValueError leaves the table as it was."""
-    primary = read_copy(disk, 1)
-    backup = read_copy(disk, primary.fields.other)
-    need(backup.fields.other == 1, 'the two GPT headers do not point at each other')
-    need(backup.entries == primary.entries, 'the two copies of the GPT differ')
-    sectors = [lba + i for copy in (backup, primary) for lba, data in copy.runs() for i in range(len(data) // disk.sector)]
-    need(len(set(sectors)) == len(sectors), 'the two copies of the GPT overlap')
-    number, entry = primary.find('boot_a')
-    need((number, entry.first, entry.last) == boot_a, 'boot_a is elsewhere in the GPT than the kernel has it')
-    need(entry.attributes & ACTIVE and not primary.find('boot_b')[1].attributes & ACTIVE, 'slot A is not the active one')
+def mark_slot_successful(disk, slot, boot_part=None, keep=None):
+    """Mark active boot_{SLOT} as started successfully in both copies of DISK's GPT.
+    Refuses to mark an inactive slot so ABL's fallback chain is never bypassed.
+    If BOOT_PART is given as (number, first, last), verifies the GPT entry matches it.
+    If KEEP is given, calls KEEP((backup, primary)) before writing.
+    Returns whether anything was written. A ValueError leaves the table as it was."""
+    slot = validate_slot_name(slot)
+    other_slot = 'b' if slot == 'a' else 'a'
+    part_name = f'boot_{slot}'
+    other_name = f'boot_{other_slot}'
+
+    primary, backup = read_verified_copies(disk)
+    number, entry = primary.find(part_name)
+    if boot_part is not None:
+        need((number, entry.first, entry.last) == boot_part,
+             f'{part_name} is elsewhere in the GPT than the kernel has it')
+    need(entry.attributes & ACTIVE and not primary.find(other_name)[1].attributes & ACTIVE,
+         f'slot {slot.upper()} is not the active one')
     if primary.entries[primary.slot_offset(number)] == MARKED:
         return False
-    keep((backup, primary))
+    if keep is not None:
+        keep((backup, primary))
     undo = []
     try:
         # One copy at a time, each read back before the other is touched; the first again once both are written.
@@ -177,6 +238,12 @@ def mark(disk, boot_a, keep):
         put_back(disk, undo, number)
         raise ValueError(f'{error}; the partition table was put back as it was') from error
     return True
+
+
+def mark(disk, boot_part, keep, slot='a'):
+    """Mark BOOT_PART, (number, first sector, last sector) as the kernel has it, for SLOT ('a' or 'b')
+    in both copies of DISK's table, after KEEP(copies) has saved them."""
+    return mark_slot_successful(disk, slot, boot_part=boot_part, keep=keep)
 
 
 def keep_on_esp(shell, esp_device, disk, sector, copies):
@@ -199,41 +266,64 @@ def keep_on_esp(shell, esp_device, disk, sector, copies):
         shell.run(f'sync; umount {ESP_MOUNT}', quiet=True)
 
 
-def mark_live(shell, esp_device):
-    """mark() on the disk the kernel has boot_a on."""
-    node = LocalFastboot(shell, CFG['disk']).sysfs('boot_a')
+def mark_live(shell, esp_device, slot='a'):
+    """mark() on the disk the kernel has boot_{slot} on. When slot=='auto', detects the active slot from GPT."""
+    if slot == 'auto':
+        node_probe = LocalFastboot(shell, CFG['disk']).sysfs('boot_a')
+        uevent_probe = dict(line.split('=', 1) for line in (node_probe / 'uevent').read_text().splitlines())
+        disk_name = re.sub(r'\d+$', '', uevent_probe['DEVNAME'])
+        sector_probe = int(shell.path(f'/sys/class/block/{disk_name}/queue/logical_block_size').read_text())
+        with closing(Disk(shell.path('/dev/' + disk_name), sector_probe)) as disk:
+            slot = detect_active_slot(disk)
+    slot = validate_slot_name(slot)
+    part_name = f'boot_{slot}'
+    node = LocalFastboot(shell, CFG['disk']).sysfs(part_name)
     uevent = dict(line.split('=', 1) for line in (node / 'uevent').read_text().splitlines())
     name = re.sub(r'\d+$', '', uevent['DEVNAME'])
     sector = int(shell.path(f'/sys/class/block/{name}/queue/logical_block_size').read_text())
     # sysfs counts in 512-byte units whatever the disk's sector size.
     first, count = (int((node / key).read_text()) * 512 // sector for key in ('start', 'size'))
     with closing(Disk(shell.path('/dev/' + name), sector)) as disk:
-        return mark(disk, (int(uevent['PARTN']), first, first + count - 1),
-                    lambda copies: keep_on_esp(shell, esp_device, '/dev/' + name, sector, copies))
+        return slot, mark(disk, (int(uevent['PARTN']), first, first + count - 1),
+                          lambda copies: keep_on_esp(shell, esp_device, '/dev/' + name, sector, copies),
+                          slot=slot)
 
 
-def request(channel, esp_device):
-    """Run this file in the installer environment behind CHANNEL: whether boot_a is marked. A RuntimeError means a
+def request(channel, esp_device, slot='a'):
+    """Run this file in the installer environment behind CHANNEL: whether boot_{slot} is marked. A RuntimeError means a
     damaged table, with the tablet kept running."""
-    report = channel.run(f'python3 {TOOL} {esp_device}')
+    cmd = f'python3 {TOOL} {esp_device}'
+    if slot != 'a':
+        cmd += f' --slot {slot}'
+    report = channel.run(cmd)
     print(report, flush=True)
     return not report.startswith('WARNING')
 
 
-def main(shell, esp_device):
+def main(shell, esp_device, slot='a'):
     hold = shell.path(HOLD)
     if hold.exists():
         sys.exit(hold.read_text())
+    effective_slot = slot if slot in VALID_SLOTS else 'a'
     try:
-        written = mark_live(shell, esp_device)
-        print('boot_a marked as started successfully in both copies of the GPT; the sectors before are on the ESP in ' + SAVED
-              if written else 'boot_a is already marked as started successfully; the GPT was not written')
+        effective_slot, written = mark_live(shell, esp_device, slot=slot)
+        print(f'boot_{effective_slot} marked as started successfully in both copies of the GPT; the sectors before are on the ESP in ' + SAVED
+              if written else f'boot_{effective_slot} is already marked as started successfully; the GPT was not written')
     except Damaged as error:
         hold.write_text(DAMAGED.format(error))
         sys.exit(hold.read_text())
     except Exception as error:
-        print(WARNING.format(error))
+        print(WARNING.format(slot=effective_slot, slot_upper=effective_slot.upper(), error=error))
+
+
+def _cli(argv=None):
+    parser = argparse.ArgumentParser(description='Detect active slot or mark active boot_{slot} successful in GPT')
+    parser.add_argument('esp_device', help='ESP block device path (e.g. /dev/sda18)')
+    parser.add_argument('--slot', choices=('a', 'b', 'auto'), default='a',
+                        help='Target slot to mark successful (default: a)')
+    args = parser.parse_args(argv)
+    main(LocalSerial(), args.esp_device, slot=args.slot)
 
 
 if __name__ == '__main__':
-    main(LocalSerial(), sys.argv[1])
+    _cli()

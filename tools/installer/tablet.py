@@ -786,7 +786,8 @@ class TabletInstaller(main.Installer):
         hook['hook_boot_image'](
             android_path=(backup if backup.is_file() else live) if android else None, no_android=not android,
             stage0_path=self.file('stage0'), uefi_path=self.file('uefi_esp'), output_path=target,
-            board_path=self.board_toml, gop_path=self.gop_toml, avbtool_path=main.AVBTOOL)
+            board_path=self.board_toml, gop_path=self.gop_toml, avbtool_path=main.AVBTOOL,
+            allow_rehook=not backup.is_file())
         sealed = hook['seal_boot_version'](target, live if whole else backup, main.AVBTOOL, self.work / 'boot-sealed.img')
         need(Path(sealed).stat().st_size == live.stat().st_size,
              f'Hooked boot_a image ({Path(sealed).stat().st_size} B) differs from boot_a ({live.stat().st_size} B)')

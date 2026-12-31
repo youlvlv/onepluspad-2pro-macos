@@ -120,6 +120,10 @@ In the first case the tablet then has 7 starts again. On a layout with Android, 
 
 Both concern only a clean install of a layout with Android. The macOS layout, updates and "Reinstall macOS" go on, and no such judgement is made of a custom system whose vbmeta does not describe the system partitions or has verification off. "Restore Android" is not held up by the first; see [Restoring Android](INSTALL.en.md#restoring-android).
 
+## Can I still install Android system updates alongside macOS
+
+Yes. Dual-slot (A/B) Virtual A/B Android OTA updates are supported via both the rootless host workflow (`android-ota-prepare` / `android-rehook`) and the on-device KernelSU / SukiSU Ultra module (`ksu-module/`), supporting symmetric A ↔ B updates without touching macOS partitions. See the [Android System Update Guide](ANDROID-OTA.en.md).
+
 ## What does not work, and what are the limitations
 
 Not available:

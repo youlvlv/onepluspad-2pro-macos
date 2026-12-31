@@ -34,6 +34,7 @@ from layout import (
     MACOS_NAME,
     TRIPLET,
     TYPES,
+    VALID_SLOTS,
     VARIANTS,
     Partition,
     Table,
@@ -45,12 +46,14 @@ from layout import (
     plan,
     product,
     show,
+    slot_backup_parts,
     stock,
     validate,
 )
 import boot_slot
 import identity
 import isc_volumes
+import ota
 import sensors
 import slots
 from sparse import encode, logical_size, zero_image
@@ -155,9 +158,13 @@ UNFINISHED = ('Android has not finished a system update, and this erases the par
               'its full package has been flashed')
 
 
+DUAL_SLOT_ACTIONS = ('inspect', 'android-ota-prepare', 'android-rehook')
+
+
 class Installer:
     boot_unmarked = False
     earlier_backup = None   # the tablet's, from its ESP
+    active_slot = 'a'
 
     def __init__(self, args, fastboot=None, serial=None, board_toml=BOARD['TOML'], gop_toml=BOARD['GOP']):
         self.args = args
@@ -196,7 +203,12 @@ class Installer:
 
     def connect(self, timeout=120):
         need(self.fb.variable('is-userspace') == 'no', 'Use bootloader fastboot, not fastbootd')
-        need(self.fb.variable('current-slot') == 'a', 'Only active slot A is supported')
+        current = self.fb.variable('current-slot')
+        if self.args.action in DUAL_SLOT_ACTIONS:
+            need(current in VALID_SLOTS, f'Unsupported active slot {current!r}')
+        else:
+            need(current == 'a', 'Only active slot A is supported')
+        self.active_slot = current
         need(self.fb.variable('unlocked').lower() in ('yes', 'true'), 'Unlock the tablet before installation')
         if not self.args.installer_image:
             self.verify_files(['installer'])
@@ -233,7 +245,11 @@ class Installer:
         slots = re.search(r'^SLOTS active=(\S+) android=(\S+) vendor_boot_a=(\S+)$', raw, re.M)
         need(slots, 'The installer environment did not report the slots')
         active, self.android, self.wanted = slots.groups()
-        need(active == 'a', 'Only active slot A is supported')
+        if self.args.action in DUAL_SLOT_ACTIONS:
+            need(active in VALID_SLOTS, f'Unsupported active slot {active!r}')
+        else:
+            need(active == 'a', 'Only active slot A is supported')
+        self.active_slot = active
         self.raw = raw
         self.table = parse(raw)
         self.existing = validate(self.table)
@@ -253,9 +269,10 @@ class Installer:
         show(self.table)
 
     def to_bootloader(self):
-        """Back to fastboot, the way every step there is reached: slot A has to be the active one still."""
+        """Back to fastboot, verifying the active slot did not unexpectedly change."""
         self.channel.reboot_bootloader()
-        need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+        expected = self.active_slot if self.args.action in DUAL_SLOT_ACTIONS else 'a'
+        need(self.fb.variable('current-slot') == expected, 'Active slot changed')
 
     def finish_preview(self):
         self.to_bootloader()
@@ -276,12 +293,15 @@ class Installer:
                 raise ValueError(f'The boot firmware cannot build a memory map from this tablet\'s device tree ({error}); '
                                  'nothing was written') from error
 
-    def mark_boot(self):
-        """Last, whether or not this run wrote boot_a: its starts have been counted since it was first written."""
-        self.boot_unmarked = not boot_slot.request(self.channel, CFG['disk'] + str(self.table.part('macos_esp').number))
+    def mark_boot(self, slot=None):
+        """Last, whether or not this run wrote boot_{slot}: its starts have been counted since it was first written."""
+        target_slot = slot or self.active_slot
+        self.boot_unmarked = not boot_slot.request(
+            self.channel, CFG['disk'] + str(self.table.part('macos_esp').number), slot=target_slot)
 
-    def preview_mark_boot(self):
-        self.preview('mark boot_a as started successfully: its A/B attribute bits and the CRCs over them in both copies of the '
+    def preview_mark_boot(self, slot=None):
+        target_slot = slot or self.active_slot
+        self.preview(f'mark boot_{target_slot} as started successfully: its A/B attribute bits and the CRCs over them in both copies of the '
                      f'GPT; the sectors before are kept on the ESP in {boot_slot.SAVED}')
 
     def preview(self, command):
@@ -1253,6 +1273,7 @@ class Installer:
                     board_path=self.board_toml,
                     gop_path=self.gop_toml,
                     avbtool_path=AVBTOOL,
+                    allow_rehook=True,
                 )
                 need(boot_target.stat().st_size == boot_copy.stat().st_size,
                      f'Re-hooked boot_a ({boot_target.stat().st_size} B) differs from live boot_a ({boot_copy.stat().st_size} B)')
@@ -1491,10 +1512,173 @@ class Installer:
         self.restore_table(original)
         print('This does not recover erased files or old Linux/macOS filesystems. Keep the bootloader unlocked.')
 
+    def android_ota_prepare(self):
+        """Workflow 1: Restore pure stock boot_{S} (and abl_{S} if modified) on the active slot before Android OTA,
+        and mark EFI/erhai-installer/ota-state.toml as ota_pending without modifying the inactive slot."""
+        slot = self.active_slot
+        esp_device = CFG['disk'] + str(self.table.part('macos_esp').number)
+        staging = self.work / f'ota-prepare-slot-{slot}'
+        staging.mkdir(parents=True, exist_ok=True)
+        esp_local = staging / 'esp'
+        esp_local.mkdir(exist_ok=True)
+
+        with self.mounted_esp(esp_device):
+            if self.esp_has(ota.OTA_STATE_REL):
+                (esp_local / ota.OTA_STATE_REL).parent.mkdir(parents=True, exist_ok=True)
+                self.channel.download('/run/esp/' + ota.OTA_STATE_REL, esp_local / ota.OTA_STATE_REL)
+            state = ota.read_ota_state(esp_local)
+            slot_dir_rel = f'{ota.ESP_BACKUP_ROOT}/slot-{slot}'
+            need(self.esp_has(f'{slot_dir_rel}/manifest.json'),
+                 f'Missing ESP backup {slot_dir_rel}/manifest.json; cannot prepare OTA on slot {slot}')
+            local_slot_dir = ota.slot_backup_dir(esp_local, slot)
+            local_slot_dir.mkdir(parents=True, exist_ok=True)
+            self.channel.download(f'/run/esp/{slot_dir_rel}/manifest.json', local_slot_dir / 'manifest.json')
+            manifest = json.loads((local_slot_dir / 'manifest.json').read_text(encoding='utf-8'))
+            for name, rec in manifest.get('files', {}).items():
+                self.channel.download(f'/run/esp/{slot_dir_rel}/{rec["filename"]}', local_slot_dir / rec['filename'])
+
+        _, resolved = ota.verify_slot_backup(esp_local, slot, require_abl=bool(state['abl_modified']))
+        restore_parts = [f'boot_{slot}']
+        if state['abl_modified'] and f'abl_{slot}' in resolved:
+            restore_parts.append(f'abl_{slot}')
+
+        for part in restore_parts:
+            self.preview(f'restore pure stock {part} from ESP backup slot-{slot}')
+        self.preview(f'set {ota.OTA_STATE_REL} to state="ota_pending", prev_slot="{slot}"')
+        self.preview('reboot directly into Android for system update (inactive slot untouched)')
+        if not self.apply:
+            print('Read-only OTA prepare plan. Add --execute to apply.')
+            return
+
+        self.to_bootloader()
+        for part in restore_parts:
+            self.fb.flash(part, resolved[part])
+        self.reconnect()
+        for part in restore_parts:
+            expected_sha = ota.sha256_file(resolved[part])
+            got_sha = self.channel.run(f'sha256sum /dev/disk/by-partlabel/{part}').split()[0]
+            need(got_sha == expected_sha, f'Readback SHA-256 mismatch after restoring {part}')
+
+        ota.write_ota_state(esp_local, {
+            'state': 'ota_pending',
+            'prev_slot': slot,
+            'active_slot': slot,
+            'abl_modified': False,
+            'boot_sha256': ota.sha256_file(resolved[f'boot_{slot}']),
+            'abl_sha256': ota.sha256_file(resolved[f'abl_{slot}']) if f'abl_{slot}' in resolved else '',
+        })
+        self.install_files([(ota.ota_state_path(esp_local), ota.OTA_STATE_REL)], esp_device)
+        self.to_bootloader()
+        self.fb.run('reboot')
+        print(f'OTA prepare complete for slot {slot}; rebooting into Android.', flush=True)
+
+    def android_rehook(self):
+        """Workflow 2: After Android OTA completes and Virtual A/B snapshot merge finishes, back up the new active
+        slot stock baseline, inject Stage 0 + UEFI into boot_{N}, mark slot N successful, and update unixnu.toml."""
+        slot = self.active_slot
+        esp_device = CFG['disk'] + str(self.table.part('macos_esp').number)
+        staging = self.work / f'ota-rehook-slot-{slot}'
+        staging.mkdir(parents=True, exist_ok=True)
+
+        # Safety Redline #2: Virtual A/B merge gate & active slot successful gate.
+        misc_path = staging / 'misc.img'
+        self.channel.download('/dev/disk/by-partlabel/misc', misc_path)
+        snap_status = slots.snapshot_status(misc_path.read_bytes(), slot)
+        if snap_status == 'none' and self.android == 'updating':
+            snap_status = 'merging'
+        slot_succ = self.fb.variable(f'slot-successful:{slot}')
+        ota.verify_ota_gates(snap_status, slot_succ, slot)
+
+        # Safety Redline #1: ensure boot_a retains a valid AVB footer when active slot is B.
+        if slot == 'b':
+            boot_a_live = staging / 'boot_a_check.img'
+            self.channel.download('/dev/disk/by-partlabel/boot_a', boot_a_live)
+            ota.verify_boot_a_preserved(boot_a_live.read_bytes())
+
+        # Download active slot stock partitions and verify boot_{N} is pure stock v4 without Stage 0 magic.
+        part_sources = {}
+        for part in slot_backup_parts(slot):
+            dst = staging / f'{part}.img'
+            self.channel.download(f'/dev/disk/by-partlabel/{part}', dst)
+            part_sources[part] = dst
+        boot_live = part_sources[f'boot_{slot}']
+        ota.verify_pure_stock_boot(boot_live.read_bytes())
+
+        # Compose hooked boot_{N} (anti-nesting enforced via allow_rehook=False).
+        hook = runpy.run_path(str(HOOK_TOOL))
+        hooked_out = staging / f'boot_{slot}-hooked.img'
+        hook_manifest = staging / f'boot_{slot}-manifest.json'
+        hook['hook_boot_image'](
+            android_path=boot_live,
+            no_android=False,
+            stage0_path=self.file('stage0'),
+            uefi_path=self.file('uefi_esp'),
+            output_path=hooked_out,
+            board_path=self.board_toml,
+            gop_path=self.gop_toml,
+            avbtool_path=AVBTOOL,
+            slot=slot,
+            expected_size=boot_live.stat().st_size,
+            manifest_path=hook_manifest,
+            allow_rehook=False,
+        )
+
+        self.preview(f'backup stock {", ".join(part_sources)} to ESP {ota.ESP_BACKUP_ROOT}/slot-{slot}/')
+        self.preview(f'flash hooked boot_{slot} ({hooked_out.stat().st_size} B) and verify SHA-256 readback')
+        self.preview_mark_boot(slot=slot)
+        self.preview(f'update {MENU} android_slot="{slot}" and reset {ota.OTA_STATE_REL} to state="idle"')
+        if not self.apply:
+            print('Read-only OTA rehook plan. Add --execute to apply.')
+            return
+
+        esp_local = staging / 'esp'
+        esp_local.mkdir(exist_ok=True)
+        ota.save_slot_backup(esp_local, slot, part_sources, verify_pure_boot=True)
+        backup_files = [
+            (p, f'{ota.ESP_BACKUP_ROOT}/slot-{slot}/{p.name}')
+            for p in sorted(ota.slot_backup_dir(esp_local, slot).iterdir())
+        ]
+        self.install_files(backup_files, esp_device)
+
+        want_sha = ota.sha256_file(hooked_out)
+        self.to_bootloader()
+        self.fb.flash(f'boot_{slot}', hooked_out)
+        self.reconnect()
+        got_sha = self.channel.run(f'sha256sum /dev/disk/by-partlabel/boot_{slot}').split()[0]
+        need(got_sha == want_sha, f'Hooked boot_{slot} readback SHA-256 mismatch')
+
+        self.mark_boot(slot=slot)
+
+        menu_local = staging / 'unixnu.toml'
+        with self.mounted_esp(esp_device):
+            if self.esp_has(MENU):
+                self.channel.download('/run/esp/' + MENU, menu_local)
+        esp_updates = []
+        if menu_local.is_file():
+            updated_menu = menu_config.set_android_slot(menu_local.read_text(encoding='utf-8'), slot)
+            menu_local.write_text(updated_menu, encoding='utf-8')
+            esp_updates.append((menu_local, MENU))
+        ota.write_ota_state(esp_local, {
+            'state': 'idle',
+            'prev_slot': '',
+            'active_slot': slot,
+            'abl_modified': False,
+            'boot_sha256': ota.sha256_file(boot_live),
+            'abl_sha256': ota.sha256_file(part_sources[f'abl_{slot}']) if f'abl_{slot}' in part_sources else '',
+        })
+        esp_updates.append((ota.ota_state_path(esp_local), ota.OTA_STATE_REL))
+        self.install_files(esp_updates, esp_device)
+        self.to_bootloader()
+        self.fb.run('reboot')
+        print(f'OTA rehook complete for slot {slot}; rebooting into UniXNU.', flush=True)
+
 
 def cli(argv=None):
     p = argparse.ArgumentParser(description='Standalone Erhai installer. Default: read-only plan.')
-    p.add_argument('action', nargs='?', choices=('inspect', 'install', 'resume', 'update', 'restore-android'), default='install')
+    p.add_argument('action', nargs='?',
+                   choices=('inspect', 'install', 'resume', 'update', 'restore-android',
+                            'android-ota-prepare', 'android-rehook'),
+                   default='install')
     p.add_argument('--serial', required=True)
     p.add_argument('--bundle', type=Path, help='Local bundle produced by tools/installer-pack')
     p.add_argument('--layout', choices=LAYOUTS, default='macos')
@@ -1518,19 +1702,19 @@ def cli(argv=None):
                    help='update: replace the System and Preboot volumes with the bundle\'s even when they are the same system, '
                         'keeping the Data volume (repair)')
     args = p.parse_args(argv)
-    if args.action in ('install', 'resume', 'update') and not args.bundle:
+    if args.action in ('install', 'resume', 'update', 'android-rehook') and not args.bundle:
         p.error('--bundle is required')
-    if args.action == 'inspect' and not (args.bundle or args.installer_image):
-        p.error('inspect needs --installer-image or --bundle')
+    if args.action in ('inspect', 'android-ota-prepare') and not (args.bundle or args.installer_image):
+        p.error(f'{args.action} needs --installer-image or --bundle')
     if args.action == 'inspect' and (args.erase_android or args.execute):
         p.error('inspect is always read-only; omit --erase-android and --execute')
     if args.keep_android_linux and (args.action != 'install' or args.erase_android):
         p.error('--keep-android-linux applies to install, which then erases no Android data and executes with --execute')
-    if args.erase_android and args.action == 'update':
-        p.error('update erases nothing and executes with --execute')
-    if args.execute and args.action not in ('update', 'resume') and not args.keep_android_linux:
-        p.error('--execute applies to update and install --keep-android-linux; install, resume and restore-android '
-                'need --erase-android')
+    if args.erase_android and args.action in ('update', 'android-ota-prepare', 'android-rehook'):
+        p.error(f'{args.action} erases nothing and executes with --execute')
+    if args.execute and args.action not in ('update', 'resume', 'android-ota-prepare', 'android-rehook') and not args.keep_android_linux:
+        p.error('--execute applies to update, android-ota-prepare, android-rehook and install --keep-android-linux; '
+                'install, resume and restore-android need --erase-android')
     if args.action == 'restore-android' and (not args.backup or not (args.bundle or args.installer_image)):
         p.error('restore-android needs --backup and --bundle or --installer-image')
     if args.reinstall_system and args.action != 'update':

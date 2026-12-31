@@ -23,8 +23,10 @@ A no-Android image has the Android v2 header and a device tree on a board that n
 header without either a ramdisk or a device tree on the others.
 """
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import runpy
@@ -394,7 +396,7 @@ def inspect_android_kernel(kernel):
     return code1, image_size
 
 
-def read_android_v4(data):
+def read_android_v4(data, *, allow_hooked=True):
     avb = parse_avb_footer(data)
     body = data[:avb['original_size']] if avb else data
     need(len(body) >= PAGE and body[:8] == b'ANDROID!', 'not an Android boot image')
@@ -406,11 +408,16 @@ def read_android_v4(data):
     ramdisk_off = PAGE + align(kernel_size)
     end = ramdisk_off + align(ramdisk_size) + align(sig_size)
     need(end <= len(body), 'truncated Android v4 boot image sections')
+    if not allow_hooked:
+        need(STAGE0_META_MAGIC not in body, 'refusing nested Stage 0 injection: input already contains Stage 0 metadata')
     kernel = bytes(body[PAGE:PAGE + kernel_size])
     if kernel[:2] == b'\x1f\x8b':
         kernel = zlib.decompress(kernel, wbits=31)
+    if not allow_hooked:
+        need(STAGE0_META_MAGIC not in kernel, 'refusing nested Stage 0 injection: kernel already contains Stage 0 metadata')
     unhooked = unhook_kernel(kernel)
     if unhooked is not None:
+        need(allow_hooked, 'refusing nested Stage 0 injection: input is already hooked')
         have_android, orig_kernel, _ = unhooked
         need(have_android == 1, 'cannot pass a no-Android image to --android')
         kernel = orig_kernel
@@ -801,9 +808,12 @@ def write_file(payload, output_path):
     os.replace(tmp_name, output_path)
 
 
-def seal_boot_image(payload, capacity, avb_meta, avbtool, output_path):
+def seal_boot_image(payload, capacity, avb_meta, avbtool, output_path, *, slot='a'):
+    need(slot in ('a', 'b'), f'unsupported slot {slot!r}; expected "a" or "b"')
+    need(capacity > 0 and capacity % PAGE == 0,
+         f'boot_{slot} partition capacity ({capacity} bytes) must be a positive multiple of {PAGE} bytes')
     need(len(payload) + (1 << 20) <= capacity,
-         f'boot payload ({len(payload)} bytes) leaves insufficient room in boot_a ({capacity} bytes)')
+         f'boot payload ({len(payload)} bytes) leaves insufficient room in boot_{slot} ({capacity} bytes)')
     output_path = Path(output_path)
     if os.path.lexists(output_path):
         st = os.lstat(output_path)
@@ -841,6 +851,9 @@ def seal_boot_image(payload, capacity, avb_meta, avbtool, output_path):
         with os.fdopen(fd, 'wb') as handle:
             handle.write(payload)
         subprocess.run([*cmd, '--image', str(tmp_path)], check=True, capture_output=True, text=True)
+        sealed_size = tmp_path.stat().st_size
+        need(sealed_size == capacity,
+             f'sealed boot_{slot} image ({sealed_size} bytes) does not match partition capacity ({capacity} bytes)')
         os.replace(tmp_path, output_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -890,28 +903,64 @@ def is_hooked_with(boot_data, *, stage0_path, uefi_path, board_path=DEFAULT_BOAR
         board, board_path)
 
 
+def write_manifest(manifest_path, *, slot, orig_sha256, stage0_bytes, uefi_bytes, output_path, capacity):
+    version_file = REPO / 'VERSION'
+    stage0_version = version_file.read_text(encoding='utf-8').strip() if version_file.is_file() else 'unknown'
+    out_bytes = Path(output_path).read_bytes()
+    record = {
+        'schema': 1,
+        'slot': slot,
+        'partition': f'boot_{slot}',
+        'partition_size': capacity,
+        'orig_sha256': orig_sha256,
+        'output_sha256': sha256_hex(out_bytes),
+        'output_size': len(out_bytes),
+        'stage0_version': stage0_version,
+        'stage0_sha256': sha256_hex(stage0_bytes),
+        'uefi_sha256': sha256_hex(uefi_bytes),
+        'timestamp': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+    }
+    write_file((json.dumps(record, indent=2) + '\n').encode('utf-8'), manifest_path)
+    return record
+
+
 def hook_boot_image(*, android_path=None, no_android=False, stage0_path, uefi_path, output_path,
                     dtb_path=None, board_path=DEFAULT_BOARD, gop_path=None, avbtool_path=DEFAULT_AVBTOOL,
-                    bundle_path=None, manager_path=None, ram=False):
+                    bundle_path=None, manager_path=None, ram=False, slot='a', expected_size=None,
+                    manifest_path=None, allow_rehook=False):
+    need(slot in ('a', 'b'), f'unsupported slot {slot!r}; expected "a" or "b"')
     need(bool(android_path) != bool(no_android), 'specify exactly one of --android or --no-android')
     need(bool(bundle_path) == bool(manager_path), '--bundle and --boot-manager go together')
     ram = ram or bool(bundle_path)
     need(not (ram and android_path), '--bundle and --ram build a --no-android RAM image')
     board = load_board_config(board_path, gop_path)
     capacity = board['boot_bytes']
+    if expected_size is not None:
+        need(isinstance(expected_size, int) and not isinstance(expected_size, bool)
+             and expected_size > 0 and expected_size % PAGE == 0,
+             f'--expected-size ({expected_size}) must be a positive multiple of {PAGE} bytes')
+        need(expected_size <= board['boot_bytes'],
+             f'--expected-size ({expected_size}) exceeds board boot_bytes ({board["boot_bytes"]})')
+        capacity = expected_size
 
     stage0 = read_regular(stage0_path, STAGE0_LIMIT)
-    uefi = read_uefi_input(read_regular(uefi_path, RAM_IMAGE_BYTES if ram else capacity))
+    uefi_raw = read_regular(uefi_path, RAM_IMAGE_BYTES if ram else capacity)
+    uefi = read_uefi_input(uefi_raw)
     need(len(uefi['shim']) >= 64, 'BootShim payload is empty or invalid')
 
     if android_path:
         need(dtb_path is None, '--dtb cannot be combined with --android (Android uses vendor_boot + dtbo)')
-        android = read_android_v4(read_regular(android_path, capacity))
+        raw_android = read_regular(android_path, capacity)
+        orig_sha = sha256_hex(raw_android)
+        android = read_android_v4(raw_android, allow_hooked=allow_rehook)
         if android['avb'] is not None:
             need(android['avb']['partition_size'] == capacity,
-                 f"Android AVB partition_size ({android['avb']['partition_size']}) != board boot_bytes ({capacity})")
+                 f"Android AVB partition_size ({android['avb']['partition_size']}) != expected boot_{slot} size ({capacity})")
         payload = compose_payload(android, stage0, uefi, board, board_path)
-        seal_boot_image(payload, capacity, android['avb'], avbtool_path, output_path)
+        seal_boot_image(payload, capacity, android['avb'], avbtool_path, output_path, slot=slot)
+        if manifest_path:
+            write_manifest(manifest_path, slot=slot, orig_sha256=orig_sha, stage0_bytes=stage0,
+                           uefi_bytes=uefi_raw, output_path=output_path, capacity=capacity)
         return output_path
 
     if dtb_path:
@@ -924,15 +973,23 @@ def hook_boot_image(*, android_path=None, no_android=False, stage0_path, uefi_pa
         need(len(payload) <= RAM_IMAGE_BYTES, f'RAM image ({len(payload)} bytes) exceeds {RAM_IMAGE_BYTES} bytes')
         write_file(payload, output_path)
         return output_path
-    seal_boot_image(payload, capacity, None, avbtool_path, output_path)
+    seal_boot_image(payload, capacity, None, avbtool_path, output_path, slot=slot)
+    if manifest_path:
+        write_manifest(manifest_path, slot=slot, orig_sha256=None, stage0_bytes=stage0,
+                       uefi_bytes=uefi_raw, output_path=output_path, capacity=capacity)
     return output_path
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--android', type=Path, help='Android v4 boot.img to hook (fresh or already hooked)')
+    mode.add_argument('--android', type=Path, help='pure stock Android v4 boot.img to hook')
     mode.add_argument('--no-android', action='store_true', help='build a standalone Stage 0 + BootShim boot.img')
+    parser.add_argument('--slot', choices=('a', 'b'), default='a', help='target A/B boot slot (default: a)')
+    parser.add_argument('--expected-size', type=int, help='expected target boot partition size in bytes (4 KiB aligned)')
+    parser.add_argument('--manifest', type=Path, help='write hook metadata manifest.json to this path')
+    parser.add_argument('--allow-rehook', action='store_true',
+                        help='allow unhooking and re-hooking an already-hooked Android boot image')
     parser.add_argument('--stage0', type=Path, required=True, help='Stage 0 flat binary (stage0.bin)')
     parser.add_argument('--uefi', type=Path, required=True, help='BootShim + UEFI image (v2/v4 or raw arm64 Image)')
     parser.add_argument('--dtb', type=Path, help='ABL DTB for --no-android when --uefi is a raw BootShim')
@@ -959,6 +1016,10 @@ def main(argv=None):
             bundle_path=args.bundle,
             manager_path=args.boot_manager,
             ram=args.ram,
+            slot=args.slot,
+            expected_size=args.expected_size,
+            manifest_path=args.manifest,
+            allow_rehook=args.allow_rehook,
         )
         digest = sha256_hex(Path(out).read_bytes())
         print(f'{digest}  {out}')

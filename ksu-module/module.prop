@@ -1,0 +1,6 @@
+id=erhai_ota_rehook
+name=OnePlus Pad 2 Pro Dual-Slot OTA & Re-hook
+version=v1.0.0
+versionCode=100
+author=onepluspad-2pro-macos
+description=Manual-only KernelSU / SukiSU Ultra helper for safe ColorOS/OxygenOS Virtual A/B OTA prepare, Stage 0 Re-hook, and ARB-guarded abl management. Never auto-writes on boot.

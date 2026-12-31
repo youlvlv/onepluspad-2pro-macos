@@ -215,11 +215,17 @@ class Stage0AndBootHookTests(unittest.TestCase):
         self.assertEqual(self.run_cli('--android', str(android_path), '--uefi', str(uefi_path), '-o', str(out2)).returncode, 0)
         self.assertEqual(out2.read_bytes(), bytes1)
 
-        # Idempotent repeat execution on an already-hooked image (new file and in-place).
+        # Anti-nesting default: passing an already-hooked image without --allow-rehook must be rejected.
+        rejected = self.run_cli('--android', str(out1), '--uefi', str(uefi_path), '-o', str(self.work / 'nested.img'))
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('refusing nested Stage 0 injection', rejected.stderr)
+        self.assertFalse((self.work / 'nested.img').exists())
+
+        # Explicit --allow-rehook: idempotent repeat execution on an already-hooked image (new file and in-place).
         out3 = self.work / 'hooked3.img'
-        self.assertEqual(self.run_cli('--android', str(out1), '--uefi', str(uefi_path), '-o', str(out3)).returncode, 0)
+        self.assertEqual(self.run_cli('--android', str(out1), '--allow-rehook', '--uefi', str(uefi_path), '-o', str(out3)).returncode, 0)
         self.assertEqual(out3.read_bytes(), bytes1)
-        self.assertEqual(self.run_cli('--android', str(out3), '--uefi', str(uefi_path), '-o', str(out3)).returncode, 0)
+        self.assertEqual(self.run_cli('--android', str(out3), '--allow-rehook', '--uefi', str(uefi_path), '-o', str(out3)).returncode, 0)
         self.assertEqual(out3.read_bytes(), bytes1)
 
         # Re-hooking an already-hooked image with a new BootShim + updated board parameter equals hooking fresh.
@@ -233,9 +239,42 @@ class Stage0AndBootHookTests(unittest.TestCase):
         fresh_v2 = self.work / 'fresh_v2.img'
         rehook_v2 = self.work / 'rehook_v2.img'
         self.assertEqual(self.run_cli('--android', str(android_path), '--uefi', str(uefi2_path), '-o', str(fresh_v2)).returncode, 0)
-        self.assertEqual(self.run_cli('--android', str(out1), '--uefi', str(uefi2_path), '-o', str(rehook_v2)).returncode, 0)
+        self.assertEqual(self.run_cli('--android', str(out1), '--allow-rehook', '--uefi', str(uefi2_path), '-o', str(rehook_v2)).returncode, 0)
         self.assertEqual(rehook_v2.read_bytes(), fresh_v2.read_bytes())
         self.assertNotEqual(rehook_v2.read_bytes(), bytes1)
+
+    def test_slot_b_expected_size_and_manifest(self):
+        import json
+        kern = make_arm64_kernel()
+        android_path = self.work / 'stock_b.img'
+        seal_with_avb(make_android_v4(kern), android_path, capacity=0x1000000)
+        shim = make_bootshim()
+        uefi_path = self.work / 'uefi.img'
+        uefi_path.write_bytes(HOOK['write_v2_boot'](shim, b'', make_fdt(), b'', 0x1E0001A7, (0x8000, 0x1000000, 0x100, 0x1F00000)))
+
+        out = self.work / 'boot_b_hooked.img'
+        manifest = self.work / 'manifest.json'
+        res = self.run_cli('--android', str(android_path), '--slot', 'b', '--expected-size', str(0x1000000),
+                           '--manifest', str(manifest), '--uefi', str(uefi_path), '-o', str(out))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(out.stat().st_size, 0x1000000)
+        meta = json.loads(manifest.read_text(encoding='utf-8'))
+        self.assertEqual(meta['slot'], 'b')
+        self.assertEqual(meta['partition'], 'boot_b')
+        self.assertEqual(meta['partition_size'], 0x1000000)
+        self.assertEqual(meta['orig_sha256'], HOOK['sha256_hex'](android_path.read_bytes()))
+        self.assertEqual(meta['output_sha256'], HOOK['sha256_hex'](out.read_bytes()))
+
+        # Unaligned or oversized --expected-size must be rejected.
+        bad_align = self.run_cli('--android', str(android_path), '--slot', 'b', '--expected-size', str(0x1000001),
+                                 '--uefi', str(uefi_path), '-o', str(self.work / 'bad1.img'))
+        self.assertNotEqual(bad_align.returncode, 0)
+        self.assertIn('multiple of 4096', bad_align.stderr)
+
+        bad_over = self.run_cli('--android', str(android_path), '--slot', 'b', '--expected-size', str(0x2000000),
+                                '--uefi', str(uefi_path), '-o', str(self.work / 'bad2.img'))
+        self.assertNotEqual(bad_over.returncode, 0)
+        self.assertIn('exceeds board boot_bytes', bad_over.stderr)
 
     def test_no_android_mode_and_rehook(self):
         shim = make_bootshim()

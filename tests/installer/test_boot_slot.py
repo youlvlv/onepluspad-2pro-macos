@@ -326,5 +326,93 @@ class OnTheTablet(unittest.TestCase):
         self.assertEqual(self.stored(), image())
 
 
+SLOT_B_SECTOR_OFF = (BOOT_B - 1) * ENTRY_SIZE + boot_slot.SLOT
+SLOT_B_SECTOR = SLOT_B_SECTOR_OFF // SECTOR
+SLOT_B_BYTE = SLOT_B_SECTOR_OFF % SECTOR
+
+
+class DualSlot(unittest.TestCase):
+    def test_detect_active_slot(self):
+        disk_a = FakeDisk(image())
+        self.assertEqual(boot_slot.detect_active_slot(disk_a), 'a')
+        status_a = boot_slot.slot_status(disk_a)
+        self.assertTrue(status_a['a']['active'])
+        self.assertFalse(status_a['b']['active'])
+
+        img_b = image(entries(flags={BOOT_A: 0x0082 << 48, BOOT_B: FLASHED | 1}))
+        disk_b = FakeDisk(img_b)
+        self.assertEqual(boot_slot.detect_active_slot(disk_b), 'b')
+
+        # Both active or neither active must be refused.
+        for bad_flags in (
+            {BOOT_A: FLASHED, BOOT_B: FLASHED},
+            {BOOT_A: 0x0082 << 48, BOOT_B: 0x0082 << 48},
+        ):
+            with self.assertRaises(ValueError):
+                boot_slot.detect_active_slot(FakeDisk(image(entries(flags=bad_flags))))
+
+    def test_mark_slot_b_only_changes_boot_b_and_crcs(self):
+        before = image(entries(flags={BOOT_A: 0x007B << 48 | 1, BOOT_B: FLASHED | 3}))
+        expected = image(entries(flags={BOOT_A: 0x007B << 48 | 1, BOOT_B: 0x007F << 48 | 3}))
+        disk, saved = FakeDisk(before), []
+        self.assertTrue(boot_slot.mark_slot_successful(disk, 'b', boot_part=(BOOT_B, BOOT_B, BOOT_B), keep=saved.append))
+        self.assertEqual(disk.stored, expected)
+        self.assertEqual(disk.written, [BACKUP_ENTRIES + SLOT_B_SECTOR, LAST, ENTRIES + SLOT_B_SECTOR, 1])
+        changed = {(lba, i) for lba in before for i in range(SECTOR) if before[lba][i] != disk.stored[lba][i]}
+        crcs = {(lba, i) for lba in COPIES for i in (*range(16, 20), *range(88, 92))}
+        slot_b_bytes = {(ENTRIES + SLOT_B_SECTOR, SLOT_B_BYTE), (BACKUP_ENTRIES + SLOT_B_SECTOR, SLOT_B_BYTE)}
+        self.assertLessEqual(changed, crcs | slot_b_bytes)
+        self.assertLessEqual(slot_b_bytes, changed)
+        # Re-marking slot B is a no-op.
+        disk.written.clear()
+        self.assertFalse(boot_slot.mark_slot_successful(disk, 'b', boot_part=(BOOT_B, BOOT_B, BOOT_B)))
+        self.assertEqual(disk.written, [])
+
+    def test_refuses_marking_inactive_slot(self):
+        # Active is A -> marking B must fail without writing.
+        disk_a = FakeDisk(image())
+        with self.assertRaisesRegex(ValueError, 'slot B is not the active one'):
+            boot_slot.mark_slot_successful(disk_a, 'b')
+        self.assertEqual(disk_a.written, [])
+
+        # Active is B -> marking A must fail without writing.
+        disk_b = FakeDisk(image(entries(flags={BOOT_A: 0x007B << 48, BOOT_B: FLASHED})))
+        with self.assertRaisesRegex(ValueError, 'slot A is not the active one'):
+            boot_slot.mark_slot_successful(disk_b, 'a')
+        self.assertEqual(disk_b.written, [])
+
+    def test_on_tablet_slot_b_and_auto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in ('run', 'dev', 'esp', 'sys/class/block/sde/queue', 'sys/class/block/sde12', 'sys/class/block/sde48'):
+                (root / path).mkdir(parents=True)
+            block = root / 'sys/class/block'
+            (block / 'sde/queue/logical_block_size').write_text('4096\n')
+            (block / 'sde/uevent').write_text('MAJOR=8\nMINOR=64\nDEVNAME=sde\nDEVTYPE=disk\n')
+            (block / 'sde12/uevent').write_text('MAJOR=8\nMINOR=76\nDEVNAME=sde12\nDEVTYPE=partition\nPARTN=12\nPARTNAME=boot_a\n')
+            (block / 'sde48/uevent').write_text('MAJOR=8\nMINOR=112\nDEVNAME=sde48\nDEVTYPE=partition\nPARTN=48\nPARTNAME=boot_b\n')
+            (block / 'sde48/start').write_text(f'{BOOT_B * 8}\n')
+            (block / 'sde48/size').write_text('8\n')
+            before = image(entries(flags={BOOT_A: 0x007B << 48, BOOT_B: FLASHED}))
+            expected = image(entries(flags={BOOT_A: 0x007B << 48, BOOT_B: 0x007F << 48}))
+            with (root / 'dev/sde').open('wb') as disk:
+                disk.truncate((LAST + 1) * SECTOR)
+                for lba, data in before.items():
+                    disk.seek(lba * SECTOR)
+                    disk.write(data)
+            shell = ScratchShell(root)
+            shell.commands = []
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                boot_slot.main(shell, '/dev/sda18', slot='auto')
+            self.assertIn('boot_b marked as started successfully', out.getvalue())
+            with (root / 'dev/sde').open('rb') as disk:
+                stored = {}
+                for lba in before:
+                    disk.seek(lba * SECTOR)
+                    stored[lba] = disk.read(SECTOR)
+            self.assertEqual(stored, expected)
+
+
 if __name__ == '__main__':
     unittest.main()

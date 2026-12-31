@@ -120,6 +120,10 @@ fastboot reboot
 
 两条只针对含 Android 的全新安装。macOS 布局、更新和“重装 macOS”不受影响；自制系统的 vbmeta 没有描述系统分区或者关了校验时，不作这个判断。“恢复 Android”不受第一条限制，见[恢复 Android](INSTALL.md#恢复-android)。
 
+## 装完 macOS 后还能给 Android 系统更新吗
+
+可以。项目已支持双槽位（A/B）对称引导与 Virtual A/B 系统更新，提供电脑端 `android-ota-prepare` / `android-rehook` 兜底与已 Root 设备的 KernelSU / SukiSU Ultra 本机模块两种闭环路径，支持 A ↔ B 槽往复更新且不破坏 macOS 分区。详细操作与安全说明见 [Android 系统更新指南](ANDROID-OTA.md)。
+
 ## 哪些不能用，有哪些限制
 
 不能用：

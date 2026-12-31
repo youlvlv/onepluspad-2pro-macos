@@ -19,16 +19,34 @@ AVB = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'build-support/av
 PAGE = 4096
 UNREADABLE = (OSError, ValueError, LookupError, struct.error, AVB['AvbError'])
 # hardware/interfaces boot/1.1/types.hal MergeStatus.
-SNAPSHOTTED, MERGING = 2, 3
+NONE, UNKNOWN, SNAPSHOTTED, MERGING, CANCELLED = 0, 1, 2, 3, 4
+MERGE_STATUS_NAMES = {
+    NONE: 'none',
+    UNKNOWN: 'unknown',
+    SNAPSHOTTED: 'snapshotted',
+    MERGING: 'merging',
+    CANCELLED: 'cancelled',
+}
+
+
+def snapshot_status(misc, active):
+    """Return the Virtual A/B snapshot merge status string ('none', 'snapshotted', 'merging', 'unknown', 'cancelled')
+    from misc_virtual_ab_message at 32 KiB in MISC."""
+    if len(misc) < (32 << 10) + 7:
+        return 'none'
+    version, magic, status, source = struct.unpack_from('<BIBB', misc, 32 << 10)
+    if (version, magic) != (2, 0x56740AB0):
+        return 'none'
+    if status == SNAPSHOTTED and source == 'ab'.index(active):
+        return 'none'
+    return MERGE_STATUS_NAMES.get(status, 'unknown')
 
 
 def updating(misc, active):
     """Whether part of the system is still in an update's snapshots on userdata, by the misc_virtual_ab_message Android keeps in
     MISC at 32 KiB (bootable/recovery bootloader_message.h). A snapshot whose own slot starts again is dropped
     (libboot_control.cpp GetMiscVirtualAbMergeStatus)."""
-    version, magic, status, source = struct.unpack_from('<BIBB', misc, 32 << 10)
-    return (version, magic) == (2, 0x56740AB0) and (
-        status == MERGING or status == SNAPSHOTTED and source != 'ab'.index(active))
+    return snapshot_status(misc, active) in ('snapshotted', 'merging')
 
 
 def vbmeta(path):
@@ -97,9 +115,9 @@ def android(path, active):
     return found or ('updating' if None not in slots.values() else 'unknown')
 
 
-def wanted(path):
+def wanted(path, slot='a'):
     try:
-        flags, found = vbmeta(path('vbmeta_a'))
+        flags, found = vbmeta(path(f'vbmeta_{slot}'))
     except UNREADABLE:
         return '-'
     return next((f'{d.image_size}:{d.salt.hex()}:{d.digest.hex()}' for d in found

@@ -1536,8 +1536,9 @@ class Acceptance(unittest.TestCase):
         for userspace, slot, unlocked, reason in (
             ('yes', 'a', 'yes', 'fastbootd'),
             ('yes', 'b', 'yes', 'fastbootd'),
-            ('no', 'b', 'yes', 'Only active slot A'),
+            ('no', 'c', 'yes', 'Unsupported active slot'),
             ('no', 'a', 'no', 'Unlock the tablet'),
+            ('no', 'b', 'no', 'Unlock the tablet'),
         ):
             with self.subTest(userspace=userspace, slot=slot, unlocked=unlocked):
                 app = self.app(apply=True)

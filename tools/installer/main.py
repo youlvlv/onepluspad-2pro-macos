@@ -47,6 +47,7 @@ from layout import (
     product,
     show,
     slot_backup_parts,
+    slot_triplet,
     stock,
     validate,
 )
@@ -158,13 +159,22 @@ UNFINISHED = ('Android has not finished a system update, and this erases the par
               'its full package has been flashed')
 
 
-DUAL_SLOT_ACTIONS = ('inspect', 'android-ota-prepare', 'android-rehook')
-
-
 class Installer:
     boot_unmarked = False
     earlier_backup = None   # the tablet's, from its ESP
     active_slot = 'a'
+
+    @property
+    def boot_part(self):
+        return f'boot_{self.active_slot}'
+
+    @property
+    def vendor_boot_part(self):
+        return f'vendor_boot_{self.active_slot}'
+
+    @property
+    def active_triplet(self):
+        return slot_triplet(self.active_slot)
 
     def __init__(self, args, fastboot=None, serial=None, board_toml=BOARD['TOML'], gop_toml=BOARD['GOP']):
         self.args = args
@@ -204,10 +214,7 @@ class Installer:
     def connect(self, timeout=120):
         need(self.fb.variable('is-userspace') == 'no', 'Use bootloader fastboot, not fastbootd')
         current = self.fb.variable('current-slot')
-        if self.args.action in DUAL_SLOT_ACTIONS:
-            need(current in VALID_SLOTS, f'Unsupported active slot {current!r}')
-        else:
-            need(current == 'a', 'Only active slot A is supported')
+        need(current in VALID_SLOTS, f'Unsupported active slot {current!r}')
         self.active_slot = current
         need(self.fb.variable('unlocked').lower() in ('yes', 'true'), 'Unlock the tablet before installation')
         if not self.args.installer_image:
@@ -242,13 +249,10 @@ class Installer:
         need('rdinit=/init' in words and 'erhai.installer=1' in words, 'Not running the RAM installer')
         mounts = raw.partition('\nMOUNTS\n')[2]
         need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
-        slots = re.search(r'^SLOTS active=(\S+) android=(\S+) vendor_boot_a=(\S+)$', raw, re.M)
-        need(slots, 'The installer environment did not report the slots')
-        active, self.android, self.wanted = slots.groups()
-        if self.args.action in DUAL_SLOT_ACTIONS:
-            need(active in VALID_SLOTS, f'Unsupported active slot {active!r}')
-        else:
-            need(active == 'a', 'Only active slot A is supported')
+        slots_match = re.search(r'^SLOTS active=(\S+) android=(\S+) vendor_boot_[ab]=(\S+)$', raw, re.M)
+        need(slots_match, 'The installer environment did not report the slots')
+        active, self.android, self.wanted = slots_match.groups()
+        need(active in VALID_SLOTS, f'Unsupported active slot {active!r}')
         self.active_slot = active
         self.raw = raw
         self.table = parse(raw)
@@ -271,8 +275,7 @@ class Installer:
     def to_bootloader(self):
         """Back to fastboot, verifying the active slot did not unexpectedly change."""
         self.channel.reboot_bootloader()
-        expected = self.active_slot if self.args.action in DUAL_SLOT_ACTIONS else 'a'
-        need(self.fb.variable('current-slot') == expected, 'Active slot changed')
+        need(self.fb.variable('current-slot') == self.active_slot, 'Active slot changed')
 
     def finish_preview(self):
         self.to_bootloader()
@@ -308,11 +311,11 @@ class Installer:
         print('PLAN ' + command, flush=True)
 
     def boot_info(self):
-        """The size and SHA-256 of each boot partition, and of the bootloader's that this model has."""
+        """The size and SHA-256 of each boot partition of the active slot, and of the bootloader's that this model has."""
         text = self.channel.run('installer-device boot-info')
         found = {name: dict(bytes=int(size), sha256=sha) for name, size, sha in re.findall(
             r'^(\S+) (\d+)\n([a-f0-9]{64})\s+/dev/disk/by-partlabel/\1$', text, re.M)}
-        for name in TRIPLET:
+        for name in self.active_triplet:
             need(name in found, f'Missing full-partition identity for {name}')
         return found
 
@@ -328,14 +331,14 @@ class Installer:
         (backup / 'table.txt').write_text(self.raw)
         android = backup / 'android'
         android.mkdir()
-        record = dict(serial=self.args.serial, disk_guid=self.table.guid,
+        record = dict(serial=self.args.serial, disk_guid=self.table.guid, active_slot=self.active_slot,
                       table_sha256=digest(backup / 'table.txt'), gpt_sha256=digest(backup / 'gpt.bin'),
-                      current=self.save(TRIPLET, info, backup / 'current'),
+                      current=self.save(self.active_triplet, info, backup / 'current'),
                       bootloader=self.save([name for name in BOOTLOADER if name in info], info, backup / 'bootloader'),
                       android_source=self.original_android(backup / 'current', android, info))
         record['android'] = {path.stem: {'bytes': path.stat().st_size, 'sha256': digest(path)} for path in android.iterdir()}
         if record['android_source'] == 'current-stock-layout':
-            for name in TRIPLET:
+            for name in self.active_triplet:
                 need(record['android'][name] == info[name], f'Incomplete original {name} backup; refusing writes')
         save_json(backup / 'backup.json', record)
         return backup
@@ -350,12 +353,13 @@ class Installer:
         return {name: info[name] for name in names}
 
     def original_android(self, current, android, info):
-        """Put Android's own boot images in ANDROID and say where they are from: CURRENT while boot_a is not hooked, as nothing
-        writes it before the end of an installation, and Android may have been installed again since an earlier backup."""
+        """Put Android's own boot images in ANDROID and say where they are from: CURRENT while active boot_{slot} is not hooked."""
         source, place, refusal = 'host-archive', self.args.android_backup, None
-        if not place and (self.existing == 'stock' or self.inspect_boot(current / 'boot_a.img') == (True, None) and
-                          self.described(current / 'vendor_boot_a.img')):
-            boot = (current / 'boot_a.img').read_bytes()
+        boot_img = current / f'{self.boot_part}.img'
+        vendor_img = current / f'{self.vendor_boot_part}.img'
+        if not place and (self.existing == 'stock' or self.inspect_boot(boot_img) == (True, None) and
+                          self.described(vendor_img)):
+            boot = boot_img.read_bytes()
             try:
                 self.check_original_boot(boot)
                 runpy.run_path(str(HOOK_TOOL))['parse_avb_footer'](boot)
@@ -368,7 +372,7 @@ class Installer:
             if any(p.name == LINUX_ROOTFS_NAME for p in self.table.parts) and self.fetch_switch_archive(android, info):
                 return 'erhai-switch-android-archive'
             return self.no_android_backup(refusal)
-        for name in TRIPLET:
+        for name in self.active_triplet:
             original = place / (name + '.img')
             need(original.is_file() and original.stat().st_size == info[name]['bytes'],
                  f'Supply a full original {name}.img in --android-backup')
@@ -474,11 +478,11 @@ class Installer:
              f'(available: {", ".join(systems)})')
 
     def compose_boot_target(self, expected_bytes):
-        """Build the Stage 0 boot_a image on the host via tools/boot-hook.py before modifying partitions."""
+        """Build the Stage 0 boot_{slot} image on the host via tools/boot-hook.py before modifying partitions."""
         hook = runpy.run_path(str(HOOK_TOOL))['hook_boot_image']
         target = self.work / 'boot-target.img'
         has_android = 'android' in LAYOUT_SYSTEMS[self.args.layout]
-        android_boot = (self.work / 'backup/android/boot_a.img') if has_android else None
+        android_boot = (self.work / f'backup/android/{self.boot_part}.img') if has_android else None
         hook(
             android_path=android_boot,
             no_android=not has_android,
@@ -488,9 +492,11 @@ class Installer:
             board_path=self.board_toml,
             gop_path=self.gop_toml,
             avbtool_path=AVBTOOL,
+            slot=self.active_slot,
+            expected_size=expected_bytes,
         )
         need(target.stat().st_size == expected_bytes,
-             f'Hooked boot_a image ({target.stat().st_size} B) differs from boot_a ({expected_bytes} B)')
+             f'Hooked {self.boot_part} image ({target.stat().st_size} B) differs from {self.boot_part} ({expected_bytes} B)')
         return target
 
     def unfinished_update(self, boot):
@@ -646,14 +652,15 @@ class Installer:
         backup_dir = self.backup(live_sizes)
         if 'android' in systems:
             self.check_aux_boot(live_sizes, json.loads((backup_dir / 'backup.json').read_text()))
-        rehook = not (keep and self.keeps_boot(backup_dir / 'current/boot_a.img'))
+        rehook = not (keep and self.keeps_boot(backup_dir / f'current/{self.boot_part}.img'))
         if rehook:
-            self.compose_boot_target(live_sizes['boot_a']['bytes'])
+            self.compose_boot_target(live_sizes[self.boot_part]['bytes'])
         self.state = dict(
             serial=self.args.serial,
             layout=self.args.layout,
+            active_slot=self.active_slot,
             manifest_sha256=digest(self.bundle / 'install.json'),
-            boot_bytes=live_sizes['boot_a']['bytes'],
+            boot_bytes=live_sizes[self.boot_part]['bytes'],
             verified_boot_sha256=None,
             table=asdict(new),
             completed=[],
@@ -668,8 +675,9 @@ class Installer:
         self.finish_install(new)
 
     def check_aux_boot(self, live_sizes, record):
+        aux = tuple(name for name in self.active_triplet if name != self.boot_part)
         modified_aux = [
-            name for name in ('init_boot_a', 'vendor_boot_a')
+            name for name in aux
             if live_sizes[name]['sha256'] != record['android'][name]['sha256']
         ]
         need(not modified_aux,
@@ -700,26 +708,24 @@ class Installer:
             self.channel = None
         self.wait_ram_session(timeout=timeout)
 
-    def park_boot(self, trial=None, mismatch_message='boot_a does not hold the RAM installer; the GPT is unchanged, stop'):
-        """Put the sealed RAM installer in boot_a before the table changes, then start it again.
-        An old system left in boot_a would start after any reset on partitions the new table re-points;
-        an erased boot_a is no way out either, as this bootloader then refuses `fastboot boot` (Load
-        Error). A reset now starts the read-only RAM installer, whose session ends in fastboot.
-        ABL takes the boot version of the TRIAL image started with `fastboot boot` from boot_a, so the parked
-        installer carries TRIAL's."""
+    def park_boot(self, trial=None, mismatch_message=None):
+        """Put the sealed RAM installer in active boot_{slot} before the table changes, then start it again."""
+        boot_part = self.boot_part
+        if mismatch_message is None:
+            mismatch_message = f'{boot_part} does not hold the RAM installer; the GPT is unchanged, stop'
         self.to_bootloader()
         image = self.args.installer_image or self.file('installer')
         with image.open('rb') as stream:
             stream.seek(-64, os.SEEK_END)
             sealed = stream.read(4) == b'AVBf'
-        need(sealed and image.stat().st_size == int(self.fb.variable('partition-size:boot_a'), 16),
-             'The RAM installer image must be AVB sealed to fill boot_a')
+        need(sealed and image.stat().st_size == int(self.fb.variable(f'partition-size:{boot_part}'), 16),
+             f'The RAM installer image must be AVB sealed to fill {boot_part}')
         if trial is not None:
             image = runpy.run_path(str(HOOK_TOOL))['seal_boot_version'](image, trial, AVBTOOL,
                                                                          self.work / 'installer-parked.img')
-        self.fb.flash('boot_a', image)
+        self.fb.flash(boot_part, image)
         self.reconnect()
-        text = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a')
+        text = self.channel.run(f'sha256sum /dev/disk/by-partlabel/{boot_part}')
         need(text.split()[:1] == [digest(image)], mismatch_message)
 
     def save_state(self):
@@ -1025,33 +1031,34 @@ class Installer:
         return boot_sha
 
     def flash_verified_boot(self, boot_target):
-        """Write the temporary-boot-verified boot_a image once, then read back and compare full SHA-256."""
+        """Write the temporary-boot-verified boot_{slot} image once, then read back and compare full SHA-256."""
+        boot_part = self.boot_part
         want_sha = digest(boot_target)
         need(want_sha == self.state.get('verified_boot_sha256'),
              'boot-target.img changed since temporary boot verification; re-run verify-boot')
-        self.fb.flash('boot_a', boot_target)
+        self.fb.flash(boot_part, boot_target)
         self.reconnect()
-        got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
+        got = self.channel.run(f'sha256sum /dev/disk/by-partlabel/{boot_part}').split()[:1]
         if got != [want_sha]:
             resume_cmd = self.resume_command()
             restore_cmd = shlex.join([
                 'python3', 'tools/install', 'restore-android', '--serial', self.args.serial,
                 '--bundle', str(self.bundle), '--backup', str(self.work / 'backup'), '--erase-android',
             ])
-            print('WARNING boot_a readback differed from the verified image; restoring the RAM installer into '
-                  'boot_a so fastboot boot stays usable.', flush=True)
+            print(f'WARNING {boot_part} readback differed from the verified image; restoring the RAM installer into '
+                  f'{boot_part} so fastboot boot stays usable.', flush=True)
             self.park_boot(
                 boot_target,
-                mismatch_message='Failed to re-park the RAM installer in boot_a after readback mismatch; '
+                mismatch_message=f'Failed to re-park the RAM installer in {boot_part} after readback mismatch; '
                                  f'backups are in {self.work / "backup"}'
             )
             self.to_bootloader()
-            print('NEXT The tablet is in bootloader fastboot with the verified RAM installer parked in boot_a.')
-            print('NEXT Retry flashing boot_a with:\n  ' + resume_cmd)
+            print(f'NEXT The tablet is in bootloader fastboot with the verified RAM installer parked in {boot_part}.')
+            print(f'NEXT Retry flashing {boot_part} with:\n  ' + resume_cmd)
             print('NEXT Or restore stock Android with:\n  ' + restore_cmd)
             raise ValueError(
-                'boot_a readback differed from the written image; the RAM installer was re-parked and verified in '
-                f'boot_a and backups are in {self.work / "backup"}. Next, run:\n  {resume_cmd}'
+                f'{boot_part} readback differed from the written image; the RAM installer was re-parked and verified in '
+                f'{boot_part} and backups are in {self.work / "backup"}. Next, run:\n  {resume_cmd}'
             )
         self.mark_boot()
         if self.args.next_boot:
@@ -1080,8 +1087,8 @@ class Installer:
         # The identity always, the sensor pack when it was built: one RAM session for both.
         actions.append(('device-files', 'macos_esp', None))
         if rehook:
-            actions.append(('verify-boot', 'boot_a', boot_target))
-            actions.append(('flash-boot', 'boot_a', boot_target))
+            actions.append(('verify-boot', self.boot_part, boot_target))
+            actions.append(('flash-boot', self.boot_part, boot_target))
         for operation, name, file in actions:
             key = operation + ':' + name
             if key in self.state['completed']:
@@ -1236,17 +1243,18 @@ class Installer:
         self.preview_mark_boot()
         self.verify_files([role for role, _, _ in managed] + ['stage0', 'uefi_esp'])
 
+        boot_part = self.boot_part
         with tempfile.TemporaryDirectory() as temporary:
-            boot_copy = Path(temporary) / 'boot_a.img'
-            self.channel.download('/dev/disk/by-partlabel/boot_a', boot_copy)
-            need(digest(boot_copy) == self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[0],
-                 'boot_a transfer mismatch while checking Stage 0')
+            boot_copy = Path(temporary) / f'{boot_part}.img'
+            self.channel.download(f'/dev/disk/by-partlabel/{boot_part}', boot_copy)
+            need(digest(boot_copy) == self.channel.run(f'sha256sum /dev/disk/by-partlabel/{boot_part}').split()[0],
+                 f'{boot_part} transfer mismatch while checking Stage 0')
             earlier = self.unfinished_update(boot_copy)
             if earlier:
-                print(f'boot_a: an update stopped before it wrote it; going on from {earlier}', flush=True)
-            boot_ok = self.keeps_boot(earlier / 'boot_a.img' if earlier else boot_copy) and not earlier
+                print(f'{boot_part}: an update stopped before it wrote it; going on from {earlier}', flush=True)
+            boot_ok = self.keeps_boot(earlier / f'{boot_part}.img' if earlier else boot_copy) and not earlier
             if not self.apply:
-                print('boot_a: unchanged' if boot_ok else 'boot_a: re-hook required')
+                print(f'{boot_part}: unchanged' if boot_ok else f'{boot_part}: re-hook required')
                 print('Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are '
                       'untouched.')
                 return
@@ -1256,11 +1264,11 @@ class Installer:
                     backup = earlier
                 else:
                     backup.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(boot_copy, backup / 'boot_a.img')
+                    shutil.copyfile(boot_copy, backup / f'{boot_part}.img')
                     save_json(backup / 'backup.json', dict(
-                        serial=self.args.serial, disk_guid=self.table.guid,
-                        current={'boot_a': {'bytes': boot_copy.stat().st_size, 'sha256': digest(boot_copy)}}))
-                boot_backup = backup / 'boot_a.img'
+                        serial=self.args.serial, disk_guid=self.table.guid, active_slot=self.active_slot,
+                        current={boot_part: {'bytes': boot_copy.stat().st_size, 'sha256': digest(boot_copy)}}))
+                boot_backup = backup / f'{boot_part}.img'
                 have_android = 'android' in systems
                 self.work.mkdir(parents=True, exist_ok=True)
                 boot_target = self.work / 'boot-target.img'
@@ -1273,10 +1281,12 @@ class Installer:
                     board_path=self.board_toml,
                     gop_path=self.gop_toml,
                     avbtool_path=AVBTOOL,
+                    slot=self.active_slot,
+                    expected_size=boot_copy.stat().st_size,
                     allow_rehook=True,
                 )
                 need(boot_target.stat().st_size == boot_copy.stat().st_size,
-                     f'Re-hooked boot_a ({boot_target.stat().st_size} B) differs from live boot_a ({boot_copy.stat().st_size} B)')
+                     f'Re-hooked {boot_part} ({boot_target.stat().st_size} B) differs from live {boot_part} ({boot_copy.stat().st_size} B)')
 
         backup.mkdir(parents=True, exist_ok=True)
         live = {}
@@ -1333,14 +1343,16 @@ class Installer:
         self.fb.run('reboot')
 
     def update_boot(self, boot_target, backup, backed_up, replaced, esp_device):
-        """Put the re-hooked BOOT_TARGET in boot_a once a trial boot has shown it reaches the desktop; otherwise put back
-        the boot_a and ESP files BACKUP holds, but no ESP files when the system they go with was REPLACED."""
+        """Put the re-hooked BOOT_TARGET in active boot_{slot} once a trial boot has shown it reaches the desktop; otherwise put back
+        the boot_{slot} and ESP files BACKUP holds, but no ESP files when the system they go with was REPLACED."""
+        boot_part = self.boot_part
+        boot_backup = backup / f'{boot_part}.img'
         want_boot_sha = digest(boot_target)
         self.park_boot(boot_target,
-                       mismatch_message='boot_a does not hold the RAM installer before update trial boot; stop')
+                       mismatch_message=f'{boot_part} does not hold the RAM installer before update trial boot; stop')
         healthy = self.trial_boot(
             boot_target, self.manifest['layout'], esp_device,
-            f'boot_a holds the sealed RAM installer and the previous boot_a backup is at {backup / "boot_a.img"}. Force a reboot '
+            f'{boot_part} holds the sealed RAM installer and the previous {boot_part} backup is at {boot_backup}. Force a reboot '
             'to bootloader fastboot and run update again with the same --work: it goes on from that backup.')
         if (backup / 'unixnu.toml').is_file():
             self.install_files([(backup / 'unixnu.toml', 'EFI/UniXNU/unixnu.toml')], esp_device)
@@ -1350,31 +1362,30 @@ class Installer:
                              'rm -f /run/esp/EFI/UniXNU/unixnu.toml && sync; '
                              'if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
         if not healthy:
-            # The previous BOOT.BIN is for the system replaced: with a new system, the ESP keeps this bundle's files.
             if backed_up and not replaced:
                 self.install_files(backed_up, esp_device)
             self.channel.run('installer-device clear-guard')
             self.to_bootloader()
-            self.fb.flash('boot_a', backup / 'boot_a.img')
+            self.fb.flash(boot_part, boot_backup)
             self.reconnect()
-            need(self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1] == [digest(backup / 'boot_a.img')],
-                 'Failed to restore original boot_a after unhealthy trial boot')
+            need(self.channel.run(f'sha256sum /dev/disk/by-partlabel/{boot_part}').split()[:1] == [digest(boot_backup)],
+                 f'Failed to restore original {boot_part} after unhealthy trial boot')
             self.to_bootloader()
             need(False,
-                 'Temporary boot of updated boot_a did not clear the boot guard counters; original boot_a ' +
+                 f'Temporary boot of updated {boot_part} did not clear the boot guard counters; original {boot_part} ' +
                  (REPLACED_ROLLBACK if replaced else 'and ESP updates were rolled back'))
         self.to_bootloader()
-        self.fb.flash('boot_a', boot_target)
+        self.fb.flash(boot_part, boot_target)
         self.reconnect()
-        got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
+        got = self.channel.run(f'sha256sum /dev/disk/by-partlabel/{boot_part}').split()[:1]
         if got != [want_boot_sha]:
-            print('WARNING updated boot_a readback differed; restoring original boot_a.', flush=True)
+            print(f'WARNING updated {boot_part} readback differed; restoring original {boot_part}.', flush=True)
             if backed_up and not replaced:
                 self.install_files(backed_up, esp_device)
             self.to_bootloader()
-            self.fb.flash('boot_a', backup / 'boot_a.img')
+            self.fb.flash(boot_part, boot_backup)
             self.fb.run('reboot')
-            need(False, 'Updated boot_a readback mismatch; restored original boot_a ' +
+            need(False, f'Updated {boot_part} readback mismatch; restored original {boot_part} ' +
                  (REPLACED_ROLLBACK if replaced else 'and ESP files'))
 
     def write_system(self, update):
@@ -1411,15 +1422,17 @@ class Installer:
         return record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid
 
     def check_slot(self, android, keep):
-        """Whether the Android of a layout that has ANDROID starts afterwards, from slot A and, but for KEEP, without the data on
-        userdata. Slot B's boot partitions are never written."""
+        """Whether the Android of a layout that has ANDROID starts afterwards from the active slot."""
+        other = 'b' if self.active_slot == 'a' else 'a'
         if android and not keep:
-            need(self.android != 'b', ON_B)
+            need(self.android != other, ON_B if other == 'b' else
+                 f'Android is in slot {other.upper()}, while slot {self.active_slot.upper()} is active; nothing was written')
             need(self.android != 'updating', UPDATING)
-        if android and self.android == 'b':
-            print('Android is in slot B: its entry in the boot menu does not start it', flush=True)
+        if android and self.android == other:
+            print(f'Android is in slot {other.upper()}: its entry in the boot menu does not start it from slot '
+                  f'{self.active_slot.upper()}', flush=True)
         elif android and self.android == 'unknown':
-            print('Which slot Android is in could not be confirmed; slot A is assumed', flush=True)
+            print(f'Which slot Android is in could not be confirmed; active slot {self.active_slot.upper()} is assumed', flush=True)
         elif not android and self.android == 'updating' and self.holds_android():
             print(UNFINISHED, flush=True)
 
@@ -1461,20 +1474,19 @@ class Installer:
         return images
 
     def holds_android(self):
-        """Whether userdata is that of an Android which starts: a layout without one erases it, and a stock boot_a beside macOS is
-        what a restore that stopped part way leaves."""
+        """Whether userdata is that of an Android which starts."""
         if not self.existing.endswith('macos'):
             return True
         with tempfile.TemporaryDirectory() as temporary:
-            boot = Path(temporary) / 'boot_a.img'
-            self.channel.download('/dev/disk/by-partlabel/boot_a', boot)
+            boot = Path(temporary) / f'{self.boot_part}.img'
+            self.channel.download(f'/dev/disk/by-partlabel/{self.boot_part}', boot)
             hooked = self.inspect_boot(boot)[1]
         return bool(hooked and hooked['have_android'])
 
     def restore_boot(self, images):
         """Before the table: the ESP, which may hold the backup, goes with that, and a reset in between starts Android."""
         self.to_bootloader()
-        for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
+        for name in (f'init_boot_{self.active_slot}', f'vendor_boot_{self.active_slot}', self.boot_part):
             self.fb.flash(name, images / (name + '.img'))
         self.reconnect()
 

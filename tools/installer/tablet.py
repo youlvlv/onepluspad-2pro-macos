@@ -331,7 +331,11 @@ class TabletInstaller(main.Installer):
                     pass   # none, or one edited into something the boot menu does not read either
                 if 'backup' in found:
                     android = root / BACKUP / 'android'
-                    found['android'] = all((android / (name + '.img')).is_file() for name in main.TRIPLET)
+                    slot_dir = root / BACKUP / f'slot-{self.active_slot}'
+                    found['android'] = (
+                        all((android / (name + '.img')).is_file() for name in self.active_triplet) or
+                        (slot_dir / f'{self.boot_part}.img').is_file()
+                    )
                 return found
         except RuntimeError:
             return {}
@@ -367,16 +371,15 @@ class TabletInstaller(main.Installer):
             self.channel.run('blockdev --setro ' + CFG['disk'])
 
     def installed_layout(self):
-        """The layout installed now, from the GPT and boot_a, or None when macOS is not installed."""
+        """The layout installed now, from the GPT and active boot_{slot}, or None when macOS is not installed."""
         if self.existing not in ('macos', 'linux-macos'):
             return None
-        boot = self.work / 'live-boot_a.img'
+        boot = self.work / f'live-{self.boot_part}.img'
         if not boot.is_file():
-            self.channel.download('/dev/disk/by-partlabel/boot_a', boot)
+            self.channel.download(f'/dev/disk/by-partlabel/{self.boot_part}', boot)
         _, hooked = self.inspect_boot(boot)
         android = bool(hooked and hooked['have_android'])
         if not hooked:
-            # Half written, or Android's own full package replaced it: the ESP's state or its menu says what boot_a is to hold.
             esp = self.read_esp()
             state = esp.get('state') or {}
             android = 'android' in (LAYOUT_SYSTEMS.get(state.get('layout')) or esp.get('systems', ()))
@@ -461,7 +464,7 @@ class TabletInstaller(main.Installer):
             need((root / BACKUP / RECORD).is_file(), 'The ESP holds no backup of the original Android')
             shutil.copytree(root / BACKUP, target)
         record = json.loads((target / RECORD).read_text())
-        for name in main.TRIPLET:
+        for name in self.active_triplet:
             # A stock tablet's current triplet is its original one, kept once.
             current = target / 'current' / (name + '.img')
             if not current.is_file() and record['current'].get(name) == record['android'].get(name):
@@ -762,24 +765,26 @@ class TabletInstaller(main.Installer):
                 self.outputs[role] = local
 
     def write_boot(self, keep):
-        """boot_a, last: the hooked image sealed with the boot version of the boot_a ABL accepts now, or accepted before a
-        power cut left boot_a part written."""
+        """Active boot_{slot}, last: the hooked image sealed with the boot version ABL accepts now."""
+        boot_part = self.boot_part
         self.boot_inputs()
-        live = self.work / 'boot_a.img'
+        live = self.work / f'{boot_part}.img'
         live.unlink(missing_ok=True)
-        self.channel.download('/dev/disk/by-partlabel/boot_a', live)
+        self.channel.download(f'/dev/disk/by-partlabel/{boot_part}', live)
         whole, _ = self.inspect_boot(live)
         if keep and whole and self.keeps_boot(live):
-            print('this release does not change boot_a; not written', flush=True)
+            print(f'this release does not change {boot_part}; not written', flush=True)
             return
-        backup = self.work / 'backup/android/boot_a.img'
+        backup = self.work / f'backup/android/{boot_part}.img'
         if not backup.is_file() and self.has_esp():
             with self.esp() as root:
-                if (root / BACKUP / 'android/boot_a.img').is_file():
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(root / BACKUP / 'android/boot_a.img', backup)
+                for rel in (f'{BACKUP}/slot-{self.active_slot}/{boot_part}.img', f'{BACKUP}/android/{boot_part}.img'):
+                    if (root / rel).is_file():
+                        backup.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(root / rel, backup)
+                        break
         android = 'android' in LAYOUT_SYSTEMS[self.args.layout]
-        need(whole or backup.is_file(), 'Writing boot_a was cut short, and the ESP holds no backup of the original one: install '
+        need(whole or backup.is_file(), f'Writing {boot_part} was cut short, and the ESP holds no backup of the original one: install '
              'from a computer with --android-backup')
         hook = runpy.run_path(str(main.HOOK_TOOL))
         target = self.work / 'boot-target.img'
@@ -787,11 +792,12 @@ class TabletInstaller(main.Installer):
             android_path=(backup if backup.is_file() else live) if android else None, no_android=not android,
             stage0_path=self.file('stage0'), uefi_path=self.file('uefi_esp'), output_path=target,
             board_path=self.board_toml, gop_path=self.gop_toml, avbtool_path=main.AVBTOOL,
+            slot=self.active_slot, expected_size=live.stat().st_size,
             allow_rehook=not backup.is_file())
         sealed = hook['seal_boot_version'](target, live if whole else backup, main.AVBTOOL, self.work / 'boot-sealed.img')
         need(Path(sealed).stat().st_size == live.stat().st_size,
-             f'Hooked boot_a image ({Path(sealed).stat().st_size} B) differs from boot_a ({live.stat().st_size} B)')
-        self.fb.flash('boot_a', sealed)
+             f'Hooked {boot_part} image ({Path(sealed).stat().st_size} B) differs from {boot_part} ({live.stat().st_size} B)')
+        self.fb.flash(boot_part, sealed)
         if self.args.next_boot:
             self.channel.run('installer-device set-next-boot ' + self.args.next_boot)
 
@@ -859,7 +865,7 @@ class TabletInstaller(main.Installer):
         self.manifest = dict(version, layout=layout, store_bytes=self.table.part(MACOS_NAME).size, files=files)
         if not change:
             self.events.step('boot')
-        if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
+        if not self.inspect_boot(self.work / f'live-{self.boot_part}.img')[0]:
             self.write_boot(False)
         with self.esp(write=True) as root:
             self.keep_bootloader(root)
@@ -938,16 +944,17 @@ class TabletInstaller(main.Installer):
             self.events.step('boot')
 
     def update_boot(self, boot_target, backup, backed_up, replaced, esp_device):
-        """boot_a re-hooked for this release, sealed with the boot version of the boot_a it replaces; on a failed write,
-        boot_a as it was, and the ESP files unless the system they go with was REPLACED."""
+        """Active boot_{slot} re-hooked for this release, sealed with the boot version it replaces."""
+        boot_part = self.boot_part
+        boot_backup = backup / f'{boot_part}.img'
         sealed = runpy.run_path(str(main.HOOK_TOOL))['seal_boot_version'](
-            boot_target, backup / 'boot_a.img', main.AVBTOOL, self.work / 'boot-sealed.img')
+            boot_target, boot_backup, main.AVBTOOL, self.work / 'boot-sealed.img')
         try:
-            self.fb.flash('boot_a', sealed)
+            self.fb.flash(boot_part, sealed)
         except (ValueError, OSError):
             if backed_up and not replaced:
                 self.install_files(backed_up, esp_device)
-            self.fb.flash('boot_a', backup / 'boot_a.img')
+            self.fb.flash(boot_part, boot_backup)
             raise
 
     def restore_android(self):

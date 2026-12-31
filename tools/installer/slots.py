@@ -135,7 +135,7 @@ def report(shell):
     def path(name):
         return shell.path('/dev/disk/by-partlabel/' + name)
     active = LocalFastboot(shell, CFG['disk']).variable('current-slot')
-    return f'SLOTS active={active} android={android(path, active)} vendor_boot_a={wanted(path)}'
+    return f'SLOTS active={active} android={android(path, active)} vendor_boot_{active}={wanted(path, active)}'
 
 
 if __name__ == '__main__':

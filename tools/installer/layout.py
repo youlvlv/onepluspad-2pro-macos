@@ -82,7 +82,8 @@ TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
 def names():
     """The partitions as boot/installer/init and device name them, in shell variables (/etc/installer-board)."""
     return ''.join(f"{key}='{value}'\n" for key, value in dict(
-        BOOT=' '.join(TRIPLET), BOOTLOADER=' '.join(BOOTLOADER), NEEDED=' '.join(('super', 'persist', *TRIPLET)),
+        BOOT=' '.join(TRIPLET), BOOT_B=' '.join(slot_triplet('b')),
+        BOOTLOADER=' '.join(BOOTLOADER), NEEDED=' '.join(('super', 'persist', *TRIPLET)),
         ESP=ESP_NAME, NVRAM=NVRAM_NAME, NVRAM_TYPE=NVRAM, LINUX_ROOTFS=LINUX_ROOTFS_NAME).items())
 
 

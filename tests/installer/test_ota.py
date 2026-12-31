@@ -180,6 +180,39 @@ class Phase3OtaTests(unittest.TestCase):
         toml_a = menu_config.set_android_slot(toml_b, 'a')
         self.assertEqual(menu_config.parse_unixnu_toml(toml_a)['android_slot'], 'a')
 
+    def test_installer_dynamic_active_slot_b(self):
+        import main as installer_main
+
+        class DummyArgs:
+            action = 'update'
+            serial = 'TEST1234'
+            bundle = None
+            work = Path('/tmp/erhai-test-work')
+            erase_android = False
+            execute = False
+            installer_image = None
+            fastboot = 'fastboot'
+
+        app = installer_main.Installer(DummyArgs(), fastboot=object(), serial=object())
+        app.active_slot = 'b'
+        self.assertEqual(app.boot_part, 'boot_b')
+        self.assertEqual(app.vendor_boot_part, 'vendor_boot_b')
+        self.assertEqual(app.active_triplet, ('boot_b', 'init_boot_b', 'vendor_boot_b'))
+
+        # On active slot B with Android on B, check_slot passes.
+        app.android = 'b'
+        app.check_slot(android=True, keep=False)
+
+        # On active slot B with Android on A (mismatch), check_slot refuses.
+        app.android = 'a'
+        with self.assertRaisesRegex(ValueError, 'Android is in slot A, while slot B is active'):
+            app.check_slot(android=True, keep=False)
+
+        # On active slot B with updating status, check_slot refuses.
+        app.android = 'updating'
+        with self.assertRaisesRegex(ValueError, 'has not finished a system update'):
+            app.check_slot(android=True, keep=False)
+
 
 if __name__ == '__main__':
     unittest.main()

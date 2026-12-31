@@ -60,11 +60,22 @@ mount_esp() {
 }
 
 check_snapshot_merged() {
-    snap_out="$(snapshotctl dump 2>&1 || true)"
-    update_line="$(echo "$snap_out" | grep -i '^Update state:' | head -n1 || true)"
-    log "snapshotctl: ${update_line:-unknown}"
-    if ! echo "$update_line" | grep -qi 'Update state: none'; then
-        die "Virtual A/B snapshot merge is not finished (${update_line:-no output})! Wait for merge to finish before re-hooking."
+    misc_dev="/dev/block/by-name/misc"
+    [ -e "$misc_dev" ] || die "misc partition not found at $misc_dev"
+    misc_st="$("$BIN" snapshot-status --misc-dev "$misc_dev" --slot "$SLOT")"
+    log "Virtual A/B misc status: $misc_st"
+    if [ "$misc_st" != "none" ]; then
+        die "Virtual A/B snapshot merge is not finished (misc status=$misc_st)! Wait for merge to finish before re-hooking."
+    fi
+    if command -v snapshotctl >/dev/null 2>&1; then
+        snap_out="$(snapshotctl dump 2>&1 || true)"
+        update_line="$(echo "$snap_out" | grep -i '^Update state:' | head -n1 || true)"
+        if [ -n "$update_line" ]; then
+            log "snapshotctl: $update_line"
+            if ! echo "$update_line" | grep -qi 'Update state: none'; then
+                die "Virtual A/B snapshot merge is not finished ($update_line)! Wait for merge to finish before re-hooking."
+            fi
+        fi
     fi
     slot_st="$("$BIN" slot-status --gpt-dev "$GPT_DEV")"
     log "GPT slot-status: $slot_st"

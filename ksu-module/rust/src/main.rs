@@ -57,6 +57,43 @@ fn write_verified(image_path: &Path, target_path: &Path) -> Result<String, Strin
     Ok(to_hex(&expected))
 }
 
+const MISC_VIRTUAL_AB_OFFSET: u64 = 32 * 1024;
+const MISC_VIRTUAL_AB_MAGIC: u32 = 0x5674_0AB0;
+
+fn read_misc_snapshot_status(misc_path: &Path, active_slot: char) -> Result<&'static str, String> {
+    if active_slot != 'a' && active_slot != 'b' {
+        return Err(format!("Unsupported slot '{active_slot}'"));
+    }
+    let mut f = OpenOptions::new()
+        .read(true)
+        .open(misc_path)
+        .map_err(|e| format!("open {}: {e}", misc_path.display()))?;
+    f.seek(SeekFrom::Start(MISC_VIRTUAL_AB_OFFSET))
+        .map_err(|e| format!("seek {}: {e}", misc_path.display()))?;
+    let mut buf = [0u8; 7];
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("read {}: {e}", misc_path.display()))?;
+    let version = buf[0];
+    let magic = u32::from_le_bytes(buf[1..5].try_into().unwrap());
+    let status = buf[5];
+    let source = buf[6];
+    if version != 2 || magic != MISC_VIRTUAL_AB_MAGIC {
+        return Ok("none");
+    }
+    let active_idx: u8 = if active_slot == 'a' { 0 } else { 1 };
+    if status == 2 && source == active_idx {
+        return Ok("none");
+    }
+    Ok(match status {
+        0 => "none",
+        1 => "unknown",
+        2 => "snapshotted",
+        3 => "merging",
+        4 => "cancelled",
+        _ => "unknown",
+    })
+}
+
 fn flag_val(args: &[String], flag: &str) -> Result<String, String> {
     args.windows(2)
         .find(|w| w[0] == flag)
@@ -70,7 +107,7 @@ fn opt_flag_val(args: &[String], flag: &str) -> Option<String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let cmd = args.first().map(String::as_str).ok_or_else(|| {
-        "Usage: erhai-rehook <detect-slot|mark-slot|verify-stock|verify-avb|inject|check-arb|write-verified> [args]"
+        "Usage: erhai-rehook <detect-slot|slot-status|snapshot-status|mark-slot|verify-stock|verify-avb|inject|check-arb|write-verified> [args]"
             .to_string()
     })?;
     let rest = &args[1..];
@@ -88,6 +125,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 "active={slot} successful={} tries={tries}",
                 if successful { "yes" } else { "no" }
             );
+            Ok(())
+        }
+        "snapshot-status" => {
+            let dev = PathBuf::from(flag_val(rest, "--misc-dev")?);
+            let slot_str = flag_val(rest, "--slot")?;
+            let slot = slot_str.chars().next().filter(|_| slot_str.len() == 1).ok_or("Invalid --slot")?;
+            let st = read_misc_snapshot_status(&dev, slot)?;
+            println!("{st}");
             Ok(())
         }
         "mark-slot" => {
@@ -375,6 +420,32 @@ mod tests {
         fs::write(&dst, vec![0x00u8; 16384]).unwrap();
         let sha = write_verified(&src, &dst).expect("write_verified");
         assert_eq!(sha, to_hex(&sha256(&vec![0x5Au8; 16384])));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_misc_snapshot_status() {
+        let dir = env::temp_dir().join("erhai_rehook_misc_test");
+        let _ = fs::create_dir_all(&dir);
+        let misc = dir.join("misc.img");
+        let mut buf = vec![0u8; 64 * 1024];
+        let off = 32 * 1024;
+        buf[off] = 2;
+        buf[off + 1..off + 5].copy_from_slice(&MISC_VIRTUAL_AB_MAGIC.to_le_bytes());
+        buf[off + 5] = 0; // NONE
+        buf[off + 6] = 0;
+        fs::write(&misc, &buf).unwrap();
+        assert_eq!(read_misc_snapshot_status(&misc, 'a').unwrap(), "none");
+
+        buf[off + 5] = 3; // MERGING
+        fs::write(&misc, &buf).unwrap();
+        assert_eq!(read_misc_snapshot_status(&misc, 'b').unwrap(), "merging");
+
+        buf[off + 5] = 2; // SNAPSHOTTED from slot 0 (a)
+        buf[off + 6] = 0;
+        fs::write(&misc, &buf).unwrap();
+        assert_eq!(read_misc_snapshot_status(&misc, 'b').unwrap(), "snapshotted");
+        assert_eq!(read_misc_snapshot_status(&misc, 'a').unwrap(), "none");
         let _ = fs::remove_dir_all(&dir);
     }
 }
